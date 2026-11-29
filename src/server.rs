@@ -164,7 +164,7 @@ pub struct ClientConnection {
     peers: Vec<(HostInfo, Box<ClientConnection>)>,
     pending_peer: Option<usize>,
     aggregating_scopes: bool,
-    cell_px: Option<(u16, u16)>,
+    term_caps: Option<(u16, u16, bool)>,
     _tunnel: Option<Child>,
     _ssh_control_dir: Option<PathBuf>,
 }
@@ -221,7 +221,7 @@ impl ClientConnection {
             peers: Vec::new(),
             pending_peer: None,
             aggregating_scopes: false,
-            cell_px: None,
+            term_caps: None,
             _tunnel: tunnel,
             _ssh_control_dir: ssh_control_dir,
         };
@@ -289,8 +289,17 @@ impl ClientConnection {
     }
 
     pub fn send(&mut self, value: &ClientMsg) -> std::io::Result<()> {
-        if let ClientMsg::SetPixelSize { cell_w, cell_h } = value {
-            self.cell_px = Some((*cell_w, *cell_h));
+        if let ClientMsg::SetPixelSize {
+            cell_w,
+            cell_h,
+            kitty_clipboard,
+        } = value
+        {
+            self.term_caps = Some((*cell_w, *cell_h, *kitty_clipboard));
+            for (_, peer) in &mut self.peers {
+                let _ = peer.send(value);
+                let _ = peer.recv::<ServerMsg>();
+            }
         }
         self.pending_peer = None;
         self.aggregating_scopes = matches!(value, ClientMsg::ListScopes);
@@ -407,8 +416,12 @@ impl ClientConnection {
         {
             return Ok(());
         }
-        if let Some((cell_w, cell_h)) = self.cell_px {
-            connection.send(&ClientMsg::SetPixelSize { cell_w, cell_h })?;
+        if let Some((cell_w, cell_h, kitty_clipboard)) = self.term_caps {
+            connection.send(&ClientMsg::SetPixelSize {
+                cell_w,
+                cell_h,
+                kitty_clipboard,
+            })?;
             let _ = connection.recv::<ServerMsg>()?;
         }
         if let Some(cb) = &self.push_cb_root {
@@ -564,6 +577,8 @@ struct ServerState {
     had_scopes: bool,
     /// Character cell size in pixels reported by the client's terminal.
     cell_px: (u16, u16),
+    /// Whether the client's terminal supports Kitty's `OSC 5522` clipboard.
+    kitty_clipboard: bool,
 }
 
 impl ServerState {
@@ -577,6 +592,7 @@ impl ServerState {
             next_id: 1,
             had_scopes: false,
             cell_px: (0, 0),
+            kitty_clipboard: false,
         }
     }
 
@@ -637,10 +653,20 @@ impl ServerState {
                 protocol: crate::protocol::PROTOCOL_VERSION,
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
-            ClientMsg::SetPixelSize { cell_w, cell_h } => {
-                self.cell_px = (cell_w, cell_h);
+            ClientMsg::SetPixelSize {
+                cell_w,
+                cell_h,
+                kitty_clipboard,
+            } => {
+                if cell_w > 0 && cell_h > 0 {
+                    self.cell_px = (cell_w, cell_h);
+                    for s in &mut self.scopes {
+                        let _ = s.scope.set_cell_pixels(cell_w, cell_h);
+                    }
+                }
+                self.kitty_clipboard = kitty_clipboard;
                 for s in &mut self.scopes {
-                    let _ = s.scope.set_cell_pixels(cell_w, cell_h);
+                    s.scope.set_kitty_clipboard(kitty_clipboard);
                 }
                 ServerMsg::Ok
             }
@@ -713,6 +739,7 @@ impl ServerState {
                 };
                 match Scope::with_terminals_in(1, Direction::Horizontal, area, &cwd, self.cell_px) {
                     Ok(mut scope) => {
+                        scope.set_kitty_clipboard(self.kitty_clipboard);
                         self.next_id += 1;
                         let name = cwd
                             .file_name()
@@ -814,7 +841,7 @@ impl ServerState {
                 // Subscribe is handled in the client thread before handle_msg.
                 ServerMsg::Ok
             }
-            ClientMsg::Input { scope_id, event } | ClientMsg::InputAsync { scope_id, event } => {
+            ClientMsg::Input { scope_id, event } => {
                 let Some(entry) = self.find_mut(scope_id) else {
                     return ServerMsg::ScopeClosed;
                 };
@@ -827,9 +854,6 @@ impl ServerState {
                 let Some(entry) = self.find_mut(scope_id) else {
                     return ServerMsg::ScopeClosed;
                 };
-                // Mouse motion or events a pane doesn't want may change nothing;
-                // avoid shipping a full snapshot for those. The client's next
-                // Poll picks up any deferred screen changes.
                 if entry.scope.revision() == before {
                     return ServerMsg::Unchanged;
                 }
@@ -838,6 +862,17 @@ impl ServerState {
                     Some(s) => ServerMsg::Snapshot(s),
                     None => ServerMsg::ScopeClosed,
                 }
+            }
+            ClientMsg::InputAsync { scope_id, event } => {
+                // InputAsync sends no RPC reply; leave `snapshot()` (which drains
+                // `passthrough` and scrollback deltas) to the subscription push
+                // loop so no terminal escape sequences are ever discarded.
+                if let Some(entry) = self.find_mut(scope_id) {
+                    let _ = entry.scope.handle_event(&event);
+                    let _ = entry.scope.prune_exited();
+                }
+                self.prune_all();
+                ServerMsg::Ok
             }
             ClientMsg::CloseProjection {
                 scope_id,

@@ -26,7 +26,6 @@ use tui_term::vt100;
 
 mod clipboard;
 mod config;
-mod copymode;
 mod crypto;
 mod debug;
 mod drag;
@@ -35,11 +34,12 @@ mod picker;
 mod projections;
 mod protocol;
 mod scopes;
+mod selection;
 mod server;
 mod switcher;
 mod view;
 
-use copymode::{CopyAction, CopyMode};
+use clipboard::ClipboardProtocol;
 use drag::Drag;
 use keybinds::{Action, KeyOutcome, KeybindState};
 use picker::{PickerAction, ScopePicker};
@@ -48,8 +48,9 @@ use protocol::{
     ClientMsg, HostInfo, NavDir, RemoteScopeSpec, ScopeSnapshot, ServerMsg, SnapshotNode,
 };
 use scopes::NavDirection;
+use selection::{CopyAction, CopyMode, PaneSelection, parser_total_scrollback};
 use switcher::{RenameAction, RenameModal, ScopeSwitcher, SwitcherAction};
-use view::{SnapshotView, hit_pane, pane_at, pane_content_rect};
+use view::{SnapshotView, hit_pane, pane_at, pane_content_rect, pane_outer_rect};
 
 struct PendingRename {
     scope_id: u64,
@@ -73,18 +74,22 @@ struct App {
     mode: Mode,
     status: ProjectionStatus,
     default_cwd: PathBuf,
+    terminal_area: Rect,
     workspace_area: Rect,
     snapshot: Option<ScopeSnapshot>,
     parsers: HashMap<usize, vt100::Parser>,
+    scrollback_totals: HashMap<usize, usize>,
     picker: Option<ScopePicker>,
     switcher: Option<ScopeSwitcher>,
     rename: Option<PendingRename>,
+    selection: Option<PaneSelection>,
     copy_mode: Option<CopyMode>,
     drag: Option<Drag>,
     /// Per-projection scrollback view offset (rows above the bottom).
     scroll: HashMap<usize, usize>,
-    /// Previous local left click, used to recognize a double-click.
-    last_click: Option<(Instant, usize, u16, u16)>,
+    /// Previous local left click `(when, pane_id, col, row, click_count)`,
+    /// used to recognize double-clicks (word) and triple-clicks (line).
+    last_click: Option<(Instant, usize, u16, u16, u8)>,
     keybinds: KeybindState,
     exit: bool,
 }
@@ -98,6 +103,7 @@ impl App {
     ) -> Result<Self> {
         let mode = Mode::Managing;
         let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let terminal_area = Rect::new(area.x, area.y, area.width.max(1), area.height.max(1));
         let workspace_area = Rect::new(
             area.x,
             area.y,
@@ -124,12 +130,15 @@ impl App {
             mode,
             status: ProjectionStatus::new(mode),
             default_cwd: default_cwd.clone(),
+            terminal_area,
             workspace_area,
             snapshot: None,
             parsers: HashMap::new(),
+            scrollback_totals: HashMap::new(),
             picker: None,
             switcher: None,
             rename: None,
+            selection: None,
             copy_mode: None,
             drag: None,
             scroll: HashMap::new(),
@@ -234,6 +243,14 @@ impl App {
         self.reset_keybinds();
         self.mode = mode;
         self.status.set_mode(mode);
+        if mode == Mode::Interacting
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|sel| self.pane_captures_mouse(sel.pane_id))
+        {
+            self.selection = None;
+        }
     }
 
     fn reset_keybinds(&mut self) {
@@ -242,8 +259,10 @@ impl App {
     }
 
     fn sync_status_chord(&mut self) {
-        self.status
-            .set_chord(self.keybinds.breadcrumbs(), self.keybinds.current_bindings());
+        self.status.set_chord(
+            self.keybinds.breadcrumbs(),
+            self.keybinds.current_bindings(),
+        );
     }
 
     fn cancel_drag(&mut self) {
@@ -252,14 +271,48 @@ impl App {
         }
     }
 
+    /// Exact screen region occupied by the pane grid (`chunks[0]` in `render`),
+    /// accounting for the current height of the bottom status / which-key bar.
+    fn current_pane_area(&self) -> Rect {
+        let status_height = if self.copy_mode.is_some() {
+            1
+        } else {
+            self.status
+                .height(self.terminal_area.width)
+                .min(self.terminal_area.height.saturating_sub(1).max(1))
+        };
+        Layout::new(
+            Direction::Vertical,
+            [Constraint::Fill(1), Constraint::Length(status_height)],
+        )
+        .split(self.terminal_area)[0]
+    }
+
+    fn activate_pane_if_needed(&mut self, id: usize) -> io::Result<()> {
+        let Some(snap) = &self.snapshot else {
+            return Ok(());
+        };
+        if snap.focused_id == id {
+            return Ok(());
+        }
+        self.client.send(&ClientMsg::ActivateProjection {
+            scope_id: snap.scope_id,
+            projection_id: id,
+        })?;
+        let reply = self.client.recv::<ServerMsg>()?;
+        self.handle_server_reply(reply)
+    }
+
     fn handle_layout_mouse(&mut self, mouse: MouseEvent) -> io::Result<bool> {
+        let pane_area = self.current_pane_area();
         let Some(snap) = &self.snapshot else {
             return Ok(false);
         };
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.drag = Drag::start(snap, self.workspace_area, mouse);
+                self.drag = Drag::start(snap, pane_area, mouse);
                 if self.drag.is_some() {
+                    self.selection = None;
                     self.copy_mode = None;
                     self.last_click = None;
                     return Ok(true);
@@ -273,23 +326,22 @@ impl App {
                 if drag.scope_id() != snap.scope_id {
                     return Ok(true);
                 }
-                let message =
-                    if let Some(destination) = drag.destination(snap, self.workspace_area, mouse) {
-                        ClientMsg::DropProjection {
-                            scope_id: snap.scope_id,
-                            source_id: drag.source(),
-                            target_id: destination.target,
-                            action: destination.action,
-                            whole_stack: drag.whole_stack(),
-                        }
-                    } else if drag.is_click(mouse) {
-                        ClientMsg::ActivateProjection {
-                            scope_id: snap.scope_id,
-                            projection_id: drag.source(),
-                        }
-                    } else {
-                        return Ok(true);
-                    };
+                let message = if let Some(destination) = drag.destination(snap, pane_area, mouse) {
+                    ClientMsg::DropProjection {
+                        scope_id: snap.scope_id,
+                        source_id: drag.source(),
+                        target_id: destination.target,
+                        action: destination.action,
+                        whole_stack: drag.whole_stack(),
+                    }
+                } else if drag.is_click(mouse) {
+                    ClientMsg::ActivateProjection {
+                        scope_id: snap.scope_id,
+                        projection_id: drag.source(),
+                    }
+                } else {
+                    return Ok(true);
+                };
                 self.client.send(&message)?;
                 let reply = self.client.recv::<ServerMsg>()?;
                 self.handle_server_reply(reply)?;
@@ -304,12 +356,13 @@ impl App {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return Ok(false);
         }
+        let pane_area = self.current_pane_area();
         let Some(snap) = &self.snapshot else {
             return Ok(false);
         };
         let Some(pane) = hit_pane(
             &snap.root,
-            self.workspace_area,
+            pane_area,
             Position::new(mouse.column, mouse.row),
         ) else {
             return Ok(false);
@@ -317,6 +370,7 @@ impl App {
         let Some((id, _)) = pane.tab else {
             return Ok(false);
         };
+        self.selection = None;
         self.copy_mode = None;
         self.last_click = None;
         self.client.send(&ClientMsg::ActivateProjection {
@@ -336,6 +390,14 @@ impl App {
         {
             self.cancel_drag();
         }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|prev| prev.scope_id != snap.scope_id)
+        {
+            self.selection = None;
+            self.copy_mode = None;
+        }
         // Offsets are measured from the bottom. When new output adds rows to
         // history, increase a scrolled-up pane's offset by the same amount so
         // its current content stays anchored instead of drifting toward the
@@ -343,12 +405,36 @@ impl App {
         let previous_totals: HashMap<_, _> = self
             .parsers
             .iter_mut()
-            .map(|(&id, parser)| (id, total_scrollback(parser)))
+            .map(|(&id, parser)| (id, parser_total_scrollback(parser)))
             .collect();
         let mut active_ids = Vec::new();
         self.sync_parsers(&snap.root, &mut active_ids);
         self.parsers.retain(|id, _| active_ids.contains(id));
         self.scroll.retain(|id, _| active_ids.contains(id));
+        self.scrollback_totals
+            .retain(|id, _| active_ids.contains(id));
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|sel| !active_ids.contains(&sel.pane_id))
+        {
+            self.selection = None;
+        }
+        if let Some(sel_pane) = self.selection.as_ref().map(|sel| sel.pane_id) {
+            let prev_capturing = self.pane_captures_mouse(sel_pane);
+            let next_capturing = snapshot_mouse_capture(&snap.root, sel_pane).unwrap_or(false);
+            if next_capturing && (self.mode == Mode::Interacting || !prev_capturing) {
+                self.selection = None;
+            }
+        }
+        if self
+            .copy_mode
+            .as_ref()
+            .is_some_and(|cm| !active_ids.contains(&cm.pane_id))
+        {
+            self.copy_mode = None;
+        }
+
         let owner_idx = (snap.scope_id >> 48) as usize;
         let owner = owner_idx
             .checked_sub(1)
@@ -359,19 +445,17 @@ impl App {
         )));
         self.snapshot = Some(snap);
 
-        // Re-apply each projection's saved scroll position onto its parser.
-        // Parsers keep their scrollback offset across polls, so this only
-        // matters after a rebuild or a fresh parser.
-        for (id, offset) in &mut self.scroll {
-            if let Some(parser) = self.parsers.get_mut(id) {
-                let total = total_scrollback(parser);
-                if *offset > 0 {
-                    let previous = previous_totals.get(id).copied().unwrap_or(total);
-                    *offset = offset.saturating_add(total.saturating_sub(previous));
-                }
-                *offset = (*offset).min(total);
-                parser.screen_mut().set_scrollback((*offset).min(total));
+        // Refresh scrollback totals and re-apply saved scroll positions.
+        for (&id, parser) in &mut self.parsers {
+            let total = parser_total_scrollback(parser);
+            self.scrollback_totals.insert(id, total);
+            let offset = self.scroll.entry(id).or_insert(0);
+            if *offset > 0 {
+                let previous = previous_totals.get(&id).copied().unwrap_or(total);
+                *offset = offset.saturating_add(total.saturating_sub(previous));
             }
+            *offset = (*offset).min(total);
+            parser.screen_mut().set_scrollback(*offset);
         }
     }
 
@@ -385,6 +469,7 @@ impl App {
                 state,
                 scrollback,
                 alternate_screen: _,
+                mouse_capture: _,
             } => {
                 active_ids.push(*id);
                 self.upsert_parser(*id, *cols, *rows, state, scrollback);
@@ -415,6 +500,9 @@ impl App {
     /// existing parser is resized if needed and the visible state applied on
     /// top, which leaves its scrollback untouched.
     fn upsert_parser(&mut self, id: usize, cols: u16, rows: u16, state: &[u8], scrollback: &[u8]) {
+        const RESET_INPUT_MODES: &[u8] =
+            b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>";
+
         let rows = rows.max(1);
         let cols = cols.max(1);
         if !scrollback.is_empty() {
@@ -430,6 +518,10 @@ impl App {
                 if (prows, pcols) != (rows, cols) {
                     parser.screen_mut().set_size(rows, cols);
                 }
+                // `vt100::Screen::state_formatted` omits reset codes when an
+                // input mode returns to its default (`None`), so clear sticky
+                // modes first before replaying `state`.
+                parser.process(RESET_INPUT_MODES);
                 parser.process(state);
             }
             None => {
@@ -463,8 +555,10 @@ impl App {
                 self.cancel_drag();
                 self.snapshot = None;
                 self.status.set_scope_name(None);
+                self.selection = None;
                 self.copy_mode = None;
                 self.parsers.clear();
+                self.scrollback_totals.clear();
                 self.scroll.clear();
                 self.client.send(&ClientMsg::ListScopes)?;
                 match self.client.recv::<ServerMsg>()? {
@@ -489,7 +583,9 @@ impl App {
                 self.cancel_drag();
                 self.snapshot = None;
                 self.parsers.clear();
+                self.scrollback_totals.clear();
                 self.scroll.clear();
+                self.selection = None;
                 self.copy_mode = None;
                 if scopes.is_empty() && self.hosts.is_empty() {
                     self.status.set_scope_name(None);
@@ -600,13 +696,27 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// True when the foreground application in `id` has enabled terminal mouse
+    /// reporting (`?9h` / `?1000h` / `?1002h` / `?1003h`).
+    fn pane_captures_mouse(&self, id: usize) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|snap| snapshot_mouse_capture(&snap.root, id))
+            .unwrap_or_else(|| {
+                self.parsers.get(&id).is_some_and(|parser| {
+                    parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+                })
+            })
+    }
+
     /// Scrolls `id`'s view by `delta` rows. Offset 0 is the bottom of the
     /// screen; positive `delta` scrolls up into history, negative toward it.
     fn scroll_pane(&mut self, id: usize, delta: i64) {
         let Some(parser) = self.parsers.get_mut(&id) else {
             return;
         };
-        let total = total_scrollback(parser);
+        let total = parser_total_scrollback(parser);
+        self.scrollback_totals.insert(id, total);
         let offset = i64::try_from(*self.scroll.get(&id).unwrap_or(&0))
             .unwrap_or_default()
             .saturating_add(delta)
@@ -636,30 +746,31 @@ impl App {
         }
     }
 
-    /// Routes a mouse wheel event: scroll local history on a normal main
-    /// screen, and forward it when the pane is alternate-screen or the app
-    /// has enabled a terminal mouse protocol.
+    /// Routes a mouse wheel event: in `Mode::Managing` scrolls local history
+    /// without disturbing child apps; in `Mode::Interacting` forwards wheel
+    /// events when the pane is alternate-screen or capturing mouse events.
     fn handle_wheel(&mut self, mouse: MouseEvent) -> io::Result<()> {
+        let pane_area = self.current_pane_area();
         let target = self
             .snapshot
             .as_ref()
-            .and_then(|snap| pane_at(&snap.root, self.workspace_area, mouse.column, mouse.row));
+            .and_then(|snap| pane_at(&snap.root, pane_area, mouse.column, mouse.row));
         let Some(id) = target else {
             return Ok(());
         };
-        let app_owns_mouse = self.parsers.get(&id).is_some_and(|parser| {
-            parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
-        });
-        if self.pane_in_alternate_screen(id) || app_owns_mouse {
+        if self.mode == Mode::Interacting
+            && (self.pane_in_alternate_screen(id) || self.pane_captures_mouse(id))
+        {
             return self.forward_event(Event::Mouse(mouse));
         }
-        // offset 0 is the bottom; increasing it moves the view into history.
-        let delta = if mouse.kind == MouseEventKind::ScrollUp {
-            3
-        } else {
-            -3
-        };
-        self.scroll_pane(id, delta);
+        if !self.pane_in_alternate_screen(id) {
+            let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                3
+            } else {
+                -3
+            };
+            self.scroll_pane(id, delta);
+        }
         Ok(())
     }
 
@@ -676,11 +787,49 @@ impl App {
         Ok(())
     }
 
-    /// Event handling while copy mode is active. Copy mode owns all input
-    /// until the user copies, quits, or jumps back to managing mode.
+    /// Copies the active mouse selection, if any, to the host clipboard and
+    /// clears the highlight.
+    fn copy_active_selection(&mut self) -> bool {
+        let Some(sel) = &self.selection else {
+            return false;
+        };
+        if !sel.is_active() {
+            return false;
+        }
+        let Some(parser) = self.parsers.get_mut(&sel.pane_id) else {
+            return false;
+        };
+        let text = sel.extract_text(parser);
+        clipboard::clipboard_set(&text);
+        self.selection = None;
+        true
+    }
+
+    fn enter_copy_mode(&mut self) {
+        let Some(id) = self.snapshot.as_ref().map(|s| s.focused_id) else {
+            return;
+        };
+        let offset = self.scroll.get(&id).copied().unwrap_or(0);
+        let Some(parser) = self.parsers.get_mut(&id) else {
+            return;
+        };
+        self.copy_mode = CopyMode::new(id, parser, offset, self.selection.as_ref());
+    }
+
+    /// Event handling while keyboard copy mode is active.
     fn handle_copy_mode_event(&mut self, event: &Event) -> io::Result<()> {
         if let Event::Resize(cols, rows) = event {
+            self.terminal_area = Rect::new(0, 0, (*cols).max(1), (*rows).max(1));
             self.workspace_area = Rect::new(0, 0, (*cols).max(1), rows.saturating_sub(1).max(1));
+            if let Some(snap) = &self.snapshot {
+                self.client.send(&ClientMsg::Resize {
+                    scope_id: snap.scope_id,
+                    cols: self.workspace_area.width,
+                    rows: self.workspace_area.height,
+                })?;
+                let reply = self.client.recv::<ServerMsg>()?;
+                self.handle_server_reply(reply)?;
+            }
             return Ok(());
         }
 
@@ -690,28 +839,11 @@ impl App {
         }
 
         if let Event::Mouse(mouse) = event {
-            let pane_id = self.copy_mode.as_ref().map(|mode| mode.pane_id);
-            let content = pane_id.and_then(|id| {
-                self.snapshot
-                    .as_ref()
-                    .and_then(|snap| pane_content_rect(&snap.root, self.workspace_area, id))
-            });
-            if let Some(content) = content {
-                let col = mouse
-                    .column
-                    .saturating_sub(content.x)
-                    .min(content.width.saturating_sub(1));
-                let row = mouse
-                    .row
-                    .saturating_sub(content.y)
-                    .min(content.height.saturating_sub(1));
-                if let Some(mode) = &mut self.copy_mode {
-                    match mouse.kind {
-                        MouseEventKind::Drag(crossterm::event::MouseButton::Left)
-                        | MouseEventKind::Moved => mode.mouse_move(col, row),
-                        MouseEventKind::Up(crossterm::event::MouseButton::Left) => mode.mouse_up(),
-                        _ => {}
-                    }
+            if let Some(mode) = &mut self.copy_mode {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => mode.scroll_wheel(3),
+                    MouseEventKind::ScrollDown => mode.scroll_wheel(-3),
+                    _ => {}
                 }
             }
             return Ok(());
@@ -733,13 +865,17 @@ impl App {
                 match mode.handle_key(*key) {
                     CopyAction::None => {}
                     CopyAction::Exit => leave = CopyLeave::Exit,
-                    CopyAction::CopyAndExit => copied = Some(mode.copy_text()),
+                    CopyAction::CopyAndExit => {
+                        copied = Some(mode.copy_text());
+                        leave = CopyLeave::Exit;
+                    }
                 }
             }
         }
 
         if let Some(text) = copied {
             clipboard::clipboard_set(&text);
+            self.selection = None;
         }
 
         match leave {
@@ -753,63 +889,155 @@ impl App {
         Ok(())
     }
 
-    /// Starts a highlighted mouse selection on a pane whose app has not
-    /// requested mouse input. Apps with mouse reporting keep their clicks.
-    fn start_mouse_selection(&mut self, mouse: MouseEvent) -> bool {
-        if mouse.kind != MouseEventKind::Down(crossterm::event::MouseButton::Left) {
-            return false;
+    /// Handles pane mouse selection gestures according to the active mode:
+    /// - `Mode::Managing`: drag/click selection is allowed on **any** pane at
+    ///   **any** time (even when the pane's app is capturing mouse events or on
+    ///   the alternate screen).
+    /// - `Mode::Interacting`: drag/click selection is allowed **only** if the
+    ///   target pane's foreground application is not capturing mouse events.
+    fn handle_selection_mouse(&mut self, mouse: MouseEvent) -> io::Result<bool> {
+        let pane_area = self.current_pane_area();
+
+        // 1. Continue an active drag gesture on its originating pane.
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(PaneSelection::is_dragging)
+        {
+            let pane_id = self.selection.as_ref().unwrap().pane_id;
+            let content = self
+                .snapshot
+                .as_ref()
+                .and_then(|snap| pane_content_rect(&snap.root, pane_area, pane_id));
+
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+                    if let Some(content) = content
+                        && content.width > 0
+                        && content.height > 0
+                    {
+                        if !self.pane_in_alternate_screen(pane_id) {
+                            if mouse.row < content.y {
+                                self.scroll_pane(pane_id, 1);
+                            } else if mouse.row >= content.bottom() {
+                                self.scroll_pane(pane_id, -1);
+                            }
+                        }
+                        let view_col = mouse
+                            .column
+                            .saturating_sub(content.x)
+                            .min(content.width.saturating_sub(1));
+                        let view_row = mouse
+                            .row
+                            .saturating_sub(content.y)
+                            .min(content.height.saturating_sub(1));
+                        let offset = self.scroll.get(&pane_id).copied().unwrap_or(0);
+                        if let (Some(sel), Some(parser)) =
+                            (&mut self.selection, self.parsers.get_mut(&pane_id))
+                        {
+                            sel.update_drag(parser, offset, view_col, view_row);
+                        }
+                    }
+                    return Ok(true);
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    if !self.pane_in_alternate_screen(pane_id) {
+                        let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                            3
+                        } else {
+                            -3
+                        };
+                        self.scroll_pane(pane_id, delta);
+                    }
+                    if let Some(content) = content
+                        && content.width > 0
+                        && content.height > 0
+                    {
+                        let view_col = mouse
+                            .column
+                            .saturating_sub(content.x)
+                            .min(content.width.saturating_sub(1));
+                        let view_row = mouse
+                            .row
+                            .saturating_sub(content.y)
+                            .min(content.height.saturating_sub(1));
+                        let offset = self.scroll.get(&pane_id).copied().unwrap_or(0);
+                        if let (Some(sel), Some(parser)) =
+                            (&mut self.selection, self.parsers.get_mut(&pane_id))
+                        {
+                            sel.update_drag(parser, offset, view_col, view_row);
+                        }
+                    }
+                    return Ok(true);
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let keep = self
+                        .selection
+                        .as_mut()
+                        .is_some_and(PaneSelection::finish_drag);
+                    if !keep {
+                        self.selection = None;
+                    }
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            }
         }
+
+        // 2. Starting a new gesture on Left Down.
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return Ok(false);
+        }
+
         let Some(snap) = &self.snapshot else {
-            return false;
+            return Ok(false);
         };
-        let Some(id) = pane_at(&snap.root, self.workspace_area, mouse.column, mouse.row) else {
-            return false;
+        let Some(id) = pane_at(&snap.root, pane_area, mouse.column, mouse.row) else {
+            return Ok(false);
         };
-        let force_local_selection = mouse.modifiers.contains(KeyModifiers::SHIFT);
-        let app_owns_mouse = self.parsers.get(&id).is_some_and(|parser| {
-            parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
-        });
-        if !force_local_selection && (self.pane_in_alternate_screen(id) || app_owns_mouse) {
-            return false;
-        }
-        let Some(content) = pane_content_rect(&snap.root, self.workspace_area, id) else {
-            return false;
+        let Some(content) = pane_content_rect(&snap.root, pane_area, id) else {
+            return Ok(false);
         };
+
+        // Clicks on non-tab borders focus the pane and clear any selection
+        // without forwarding border coordinates to child apps.
         if !content.contains(Position::new(mouse.column, mouse.row)) {
-            return false;
-        }
-        let col = mouse.column - content.x;
-        let row = mouse.row - content.y;
-        let now = Instant::now();
-        let double_click =
-            self.last_click
-                .take()
-                .is_some_and(|(last_at, last_id, last_col, last_row)| {
-                    last_id == id
-                        && last_col == col
-                        && last_row == row
-                        && now.duration_since(last_at) <= Duration::from_millis(450)
-                });
-        if !double_click {
-            self.last_click = Some((now, id, col, row));
-        }
-        let Some(parser) = self.parsers.get(&id) else {
-            return false;
-        };
-        let Some(mut mode) = CopyMode::new(id, parser) else {
-            return false;
-        };
-        let started = if double_click {
-            mode.select_word_at(col, row)
-        } else {
-            mode.mouse_down(col, row)
-        };
-        if !started {
+            self.selection = None;
             self.last_click = None;
-            return false;
+            self.activate_pane_if_needed(id)?;
+            return Ok(true);
         }
-        self.copy_mode = Some(mode);
-        true
+
+        // In Interacting mode, yield to applications that capture mouse events.
+        if self.mode == Mode::Interacting && self.pane_captures_mouse(id) {
+            self.selection = None;
+            self.last_click = None;
+            return Ok(false);
+        }
+
+        let view_col = mouse.column - content.x;
+        let view_row = mouse.row - content.y;
+        let now = Instant::now();
+        let click_count = match self.last_click {
+            Some((last_at, last_id, last_col, last_row, prev_count))
+                if last_id == id
+                    && last_col.abs_diff(view_col) <= 1
+                    && last_row == view_row
+                    && now.duration_since(last_at) <= Duration::from_millis(450) =>
+            {
+                if prev_count >= 3 { 1 } else { prev_count + 1 }
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, id, view_col, view_row, click_count));
+
+        self.activate_pane_if_needed(id)?;
+
+        let offset = self.scroll.get(&id).copied().unwrap_or(0);
+        self.selection = self.parsers.get_mut(&id).and_then(|parser| {
+            PaneSelection::start_mouse(id, parser, offset, view_col, view_row, click_count)
+        });
+        Ok(true)
     }
 
     fn handle_pushed_server_msg(&mut self, msg: ServerMsg) -> io::Result<()> {
@@ -1007,11 +1235,10 @@ impl App {
                 self.paste_from_clipboard()?;
             }
             Action::CopySelection => {
-                if let Some(selection) = &self.copy_mode
-                    && selection.has_selection()
-                {
-                    clipboard::clipboard_set(&selection.copy_text());
-                }
+                self.copy_active_selection();
+            }
+            Action::EnterCopyMode => {
+                self.enter_copy_mode();
             }
             Action::ScrollPage(dir) => {
                 if let Some(id) = self.snapshot.as_ref().map(|s| s.focused_id) {
@@ -1186,13 +1413,10 @@ impl App {
                 {
                     prompt.extend(text.chars().filter(|ch| !ch.is_control()));
                 }
-            } else if self
-                .copy_mode
-                .as_ref()
-                .is_some_and(|mode| !mode.is_mouse_selection() || mode.is_dragging())
-            {
+            } else if self.copy_mode.is_some() {
                 self.handle_copy_mode_event(&event)?;
             } else if let Event::Resize(cols, rows) = event {
+                self.terminal_area = Rect::new(0, 0, cols.max(1), rows.max(1));
                 self.workspace_area = Rect::new(0, 0, cols.max(1), rows.saturating_sub(1).max(1));
                 if let Some(snap) = &self.snapshot {
                     self.client.send(&ClientMsg::Resize {
@@ -1352,27 +1576,17 @@ impl App {
             {
                 // A layout gesture or tab click owns the mouse.
             } else if let Event::Mouse(mouse) = &event
-                && self.start_mouse_selection(*mouse)
+                && self.handle_selection_mouse(*mouse)?
             {
-                // The selection overlay owns the drag until mouse-up.
+                // A pane selection gesture or border click handled the mouse.
             } else if let Event::Key(key) = &event
                 && key.kind == KeyEventKind::Press
-                && key.modifiers == KeyModifiers::NONE
-                && matches!(key.code, KeyCode::Char('c'))
-                && self.copy_mode.as_ref().is_some_and(CopyMode::has_selection)
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                && self.copy_active_selection()
             {
-                if let Some(selection) = &self.copy_mode {
-                    clipboard::clipboard_set(&selection.copy_text());
-                }
-            } else if let Event::Key(key) = &event
-                && key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Esc
-                && self
-                    .copy_mode
-                    .as_ref()
-                    .is_some_and(CopyMode::is_mouse_selection)
-            {
-                self.copy_mode = None;
+                // Ctrl+Shift+C copied the active selection in either mode.
             } else {
                 match self.mode {
                     Mode::Interacting => match &event {
@@ -1392,6 +1606,24 @@ impl App {
                             ) =>
                         {
                             self.handle_wheel(*mouse_event)?;
+                        }
+                        Event::Mouse(mouse_event) => {
+                            let pane_area = self.current_pane_area();
+                            let forward = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|snap| {
+                                    pane_at(
+                                        &snap.root,
+                                        pane_area,
+                                        mouse_event.column,
+                                        mouse_event.row,
+                                    )
+                                })
+                                .is_some_and(|id| self.pane_captures_mouse(id));
+                            if forward {
+                                self.forward_event(event)?;
+                            }
                         }
                         Event::Key(key_event)
                             if key_event.kind == KeyEventKind::Press
@@ -1420,11 +1652,8 @@ impl App {
                                 &event,
                                 Event::Key(k) if k.kind == KeyEventKind::Release
                             );
-                            let is_mouse_event = matches!(&event, Event::Mouse(_));
                             if !key_release {
-                                if !is_mouse_event
-                                    && let Some(id) = self.snapshot.as_ref().map(|s| s.focused_id)
-                                {
+                                if let Some(id) = self.snapshot.as_ref().map(|s| s.focused_id) {
                                     self.snap_to_bottom(id);
                                 }
                                 self.forward_event(event)?;
@@ -1440,18 +1669,27 @@ impl App {
                             ) =>
                         {
                             self.status.set_error(None);
-                            match self.keybinds.handle_key(*key_event) {
-                                KeyOutcome::Execute(action) => {
-                                    self.sync_status_chord();
-                                    self.execute_managing_action(action)?;
+                            if key_event.kind == KeyEventKind::Press
+                                && key_event.code == KeyCode::Esc
+                                && key_event.modifiers == KeyModifiers::NONE
+                                && !self.keybinds.is_in_chord()
+                                && self.selection.is_some()
+                            {
+                                self.selection = None;
+                            } else {
+                                match self.keybinds.handle_key(*key_event) {
+                                    KeyOutcome::Execute(action) => {
+                                        self.sync_status_chord();
+                                        self.execute_managing_action(action)?;
+                                    }
+                                    KeyOutcome::EnteredGroup
+                                    | KeyOutcome::SteppedBack
+                                    | KeyOutcome::Cancelled
+                                    | KeyOutcome::Unbound => {
+                                        self.sync_status_chord();
+                                    }
+                                    KeyOutcome::Unhandled => {}
                                 }
-                                KeyOutcome::EnteredGroup
-                                | KeyOutcome::SteppedBack
-                                | KeyOutcome::Cancelled
-                                | KeyOutcome::Unbound => {
-                                    self.sync_status_chord();
-                                }
-                                KeyOutcome::Unhandled => {}
                             }
                         }
                         Event::Mouse(mouse_event)
@@ -1478,10 +1716,13 @@ impl App {
 
 impl Widget for &App {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let status_height = self
-            .status
-            .height(area.width)
-            .min(area.height.saturating_sub(1).max(1));
+        let status_height = if self.copy_mode.is_some() {
+            1
+        } else {
+            self.status
+                .height(area.width)
+                .min(area.height.saturating_sub(1).max(1))
+        };
         let chunks = Layout::new(
             Direction::Vertical,
             [Constraint::Fill(1), Constraint::Length(status_height)],
@@ -1491,21 +1732,33 @@ impl Widget for &App {
         if let Some(snap) = &self.snapshot {
             SnapshotView::new(snap, &self.parsers).render(chunks[0], buf);
         }
-        self.status.render(chunks[1], buf);
-        if let (Some(drag), Some(snap)) = (&self.drag, &self.snapshot) {
-            drag.render(snap, chunks[0], chunks[1], buf);
-        }
 
         if let Some(copy_mode) = &self.copy_mode {
-            if copy_mode.is_mouse_selection() {
-                if let Some(snap) = &self.snapshot
-                    && let Some(area) = pane_content_rect(&snap.root, chunks[0], copy_mode.pane_id)
-                {
-                    copy_mode.render(area, buf);
-                }
-            } else {
-                copy_mode.render(chunks[0], buf);
+            if let Some(snap) = &self.snapshot
+                && let Some(pane_rect) = pane_outer_rect(&snap.root, chunks[0], copy_mode.pane_id)
+            {
+                copy_mode.render_in_pane(pane_rect, buf);
             }
+            copy_mode.render_status(chunks[1], buf);
+        } else {
+            if let (Some(sel), Some(snap)) = (&self.selection, &self.snapshot)
+                && sel.is_active()
+                && let Some(inner) = pane_content_rect(&snap.root, chunks[0], sel.pane_id)
+                && let Some(parser) = self.parsers.get(&sel.pane_id)
+            {
+                let total = self
+                    .scrollback_totals
+                    .get(&sel.pane_id)
+                    .copied()
+                    .unwrap_or(0);
+                let offset = self.scroll.get(&sel.pane_id).copied().unwrap_or(0);
+                sel.render_highlight(parser.screen(), total, offset, inner, buf);
+            }
+            self.status.render(chunks[1], buf);
+        }
+
+        if let (Some(drag), Some(snap)) = (&self.drag, &self.snapshot) {
+            drag.render(snap, chunks[0], chunks[1], buf);
         }
 
         if let Some(picker) = &self.picker {
@@ -1550,14 +1803,6 @@ enum CopyLeave {
     Manage,
 }
 
-/// Number of scrolled-out rows currently available in a parser's scrollback.
-fn total_scrollback(parser: &mut vt100::Parser) -> usize {
-    parser.screen_mut().set_scrollback(usize::MAX);
-    let total = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(0);
-    total
-}
-
 fn snapshot_alternate_screen(node: &SnapshotNode, id: usize) -> Option<bool> {
     match node {
         SnapshotNode::Leaf {
@@ -1575,83 +1820,21 @@ fn snapshot_alternate_screen(node: &SnapshotNode, id: usize) -> Option<bool> {
     }
 }
 
-/// Queries the real terminal for its character cell size in pixels via
-/// `CSI 16 t` (supported by kitty, wezterm, xterm, ...). Returns `None` when
-/// the terminal doesn't answer.
-fn query_pixel_sizes() -> Option<(u16, u16)> {
-    #[cfg(unix)]
-    {
-        use std::io::{Read, Write};
-        use std::os::fd::AsRawFd;
-        use std::time::{Duration, Instant};
-
-        // The response arrives on the terminal's input; read it from the
-        // controlling tty directly so crossterm's own event reader (which
-        // starts later) never sees these bytes.
-        let mut tty = std::fs::OpenOptions::new()
-            .read(true)
-            .open("/dev/tty")
-            .ok()?;
-        // The fd is a fresh open of /dev/tty, so the nonblocking flag only
-        // affects this handle and disappears when it's dropped.
-        unsafe {
-            libc::fcntl(tty.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
-        }
-
-        let _ = crossterm::terminal::enable_raw_mode();
-        let result = (|| {
-            let mut stdout = io::stdout();
-            stdout.write_all(b"\x1b[16t").ok()?;
-            stdout.flush().ok()?;
-
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 128];
-            let start = Instant::now();
-            loop {
-                if let Some((h, w)) = parse_pixel_response(&buf, b'6') {
-                    return Some((w, h));
-                }
-                if start.elapsed() > Duration::from_millis(300) {
-                    return None;
-                }
-                match tty.read(&mut chunk) {
-                    Ok(0) => return None,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return None,
-                }
-            }
-        })();
-        let _ = crossterm::terminal::disable_raw_mode();
-        result
+fn snapshot_mouse_capture(node: &SnapshotNode, id: usize) -> Option<bool> {
+    match node {
+        SnapshotNode::Leaf {
+            id: leaf_id,
+            mouse_capture,
+            ..
+        } => (*leaf_id == id).then_some(*mouse_capture),
+        SnapshotNode::Split { children, .. } => children
+            .iter()
+            .find_map(|child| snapshot_mouse_capture(&child.node, id)),
+        SnapshotNode::Tabs { pages, .. } => pages
+            .iter()
+            .find(|page| page.id == id)
+            .map(|page| page.mouse_capture),
     }
-    #[cfg(not(unix))]
-    None
-}
-
-/// Finds a `ESC [ <kind> ; <height> ; <width> t` response in `buf`.
-fn parse_pixel_response(buf: &[u8], kind: u8) -> Option<(u16, u16)> {
-    let mut i = 0;
-    while i + 4 <= buf.len() {
-        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == kind && buf[i + 3] == b';' {
-            let rest = &buf[i + 4..];
-            let mut parts = rest.split(|&b| b == b';' || b == b't');
-            let height = parse_num(parts.next()?)?;
-            let width = parse_num(parts.next()?)?;
-            return Some((height, width));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_num(bytes: &[u8]) -> Option<u16> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 fn to_nav_dir(dir: NavDirection) -> NavDir {
@@ -1725,11 +1908,16 @@ fn main() -> Result<()> {
 
     let mut client = server::connect_or_spawn(&addr)?;
 
-    // Report the real terminal's cell size in pixels so the server can put it
-    // in the PTY's TIOCGWINSZ and answer size queries. Without it programs
-    // like `kitty +kitten icat` think the terminal can't report pixel sizes.
-    if let Some((cell_w, cell_h)) = query_pixel_sizes() {
-        let _ = client.send(&ClientMsg::SetPixelSize { cell_w, cell_h });
+    let caps = clipboard::query_terminal_capabilities();
+    clipboard::set_clipboard_protocol(caps.clipboard);
+    let kitty_clipboard = caps.clipboard == ClipboardProtocol::KittyOsc5522;
+    let (cell_w, cell_h) = caps.cell_px.unwrap_or((0, 0));
+    if (cell_w > 0 && cell_h > 0) || kitty_clipboard {
+        let _ = client.send(&ClientMsg::SetPixelSize {
+            cell_w,
+            cell_h,
+            kitty_clipboard,
+        });
         let _ = client.recv::<ServerMsg>();
     }
 
@@ -1765,6 +1953,8 @@ fn main() -> Result<()> {
         )
         .map_err(io::Error::other)?;
         let _capture = MouseCaptureGuard;
+        #[cfg(unix)]
+        let _osc_stdin = clipboard::StdinOscFilterGuard::install();
 
         let size = terminal.size()?;
         let area = Rect::new(0, 0, size.width, size.height);
@@ -1816,6 +2006,7 @@ mod tests {
                         state: Vec::new(),
                         scrollback: Vec::new(),
                         alternate_screen: false,
+                        mouse_capture: false,
                     },
                     crate::protocol::TabPageSnapshot {
                         id: 2,
@@ -1825,6 +2016,7 @@ mod tests {
                         state: Vec::new(),
                         scrollback: Vec::new(),
                         alternate_screen: false,
+                        mouse_capture: false,
                     },
                 ],
             },
@@ -1895,20 +2087,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_cell_size_response() {
-        // CSI 16 t replies with ESC [ 6 ; <height> ; <width> t.
-        assert_eq!(parse_pixel_response(b"\x1b[6;23;10t", b'6'), Some((23, 10)));
-        // Extra bytes before the response are tolerated.
-        assert_eq!(
-            parse_pixel_response(b"\x1b[?2004l\x1b[6;24;12t", b'6'),
-            Some((24, 12))
-        );
-        // Partial / malformed responses are ignored.
-        assert_eq!(parse_pixel_response(b"\x1b[6;23", b'6'), None);
-        assert_eq!(parse_pixel_response(b"nothing here", b'6'), None);
-    }
-
-    #[test]
     fn slice_contains_works() {
         let state = b"\x1b[?25h\x1b_Gi=1;OK\x1b\\\x1b[?1;2c";
         assert!(slice_contains(state, b"\x1b[?1;2c"), "da not found");
@@ -1921,6 +2099,7 @@ mod tests {
             state: state.to_vec(),
             scrollback: Vec::new(),
             alternate_screen: false,
+            mouse_capture: false,
         };
         assert!(
             root_has_raw_state(&root, &|s: &[u8]| slice_contains(s, b"\x1b[?1;2c")),
@@ -1976,6 +2155,7 @@ echo E2E_DONE
             .send(&ClientMsg::SetPixelSize {
                 cell_w: 12,
                 cell_h: 24,
+                kitty_clipboard: false,
             })
             .unwrap();
         let _ = client.recv::<ServerMsg>();

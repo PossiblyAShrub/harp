@@ -262,6 +262,7 @@ mod tests {
                         state: Vec::new(),
                         scrollback: Vec::new(),
                         alternate_screen: false,
+                        mouse_capture: false,
                     })
                     .collect(),
                 active: 0,

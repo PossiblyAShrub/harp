@@ -281,6 +281,7 @@ impl Machine {
 pub struct Term {
     writer: Box<dyn Write + Send>,
     parser: Arc<Mutex<vt100::Parser>>,
+    raw_output: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _reader: JoinHandle<()>,
@@ -325,9 +326,11 @@ impl Term {
         let mut reader = pair.master.try_clone_reader().expect("pty reader");
         let writer = pair.master.take_writer().expect("pty writer");
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
+        let raw_output = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
         let parser_bg = Arc::clone(&parser);
+        let raw_bg = Arc::clone(&raw_output);
         let closed_bg = Arc::clone(&closed);
         let reader_handle = thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -335,6 +338,7 @@ impl Term {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        raw_bg.lock().unwrap().extend_from_slice(&buf[..n]);
                         let mut p = parser_bg.lock().unwrap();
                         p.process(&buf[..n]);
                     }
@@ -346,6 +350,7 @@ impl Term {
         Self {
             writer,
             parser,
+            raw_output,
             closed,
             child,
             _reader: reader_handle,
@@ -361,6 +366,26 @@ impl Term {
 
     pub fn screen_text(&self) -> String {
         self.parser.lock().unwrap().screen().contents()
+    }
+
+    pub fn wait_for_raw(&self, needle: &[u8], timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            if self
+                .raw_output
+                .lock()
+                .unwrap()
+                .windows(needle.len())
+                .any(|w| w == needle)
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout && !self.closed.load(Ordering::Acquire),
+                "timed out after {timeout:?} waiting for raw sequence {needle:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn try_wait_for(&self, pred: impl Fn(&str) -> bool, timeout: Duration) -> Option<Duration> {

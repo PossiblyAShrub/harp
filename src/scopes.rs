@@ -56,9 +56,16 @@ impl NavDirection {
 pub struct Projection(ProjectionTerm);
 
 impl Projection {
-    fn from_spec(spec: &ScopeSpec, cols: u16, rows: u16, cell_px: (u16, u16)) -> Result<Self> {
+    fn from_spec(
+        spec: &ScopeSpec,
+        cols: u16,
+        rows: u16,
+        cell_px: (u16, u16),
+        kitty_clipboard: bool,
+    ) -> Result<Self> {
         let mut term = crate::debug::launch_program(&spec.program, cols, rows, &spec.cwd)?;
         term.set_cell_size(cell_px.0, cell_px.1)?;
+        term.set_kitty_clipboard(kitty_clipboard);
         Ok(Self(term))
     }
 
@@ -72,6 +79,10 @@ impl Projection {
 
     fn set_cell_pixels(&mut self, w: u16, h: u16) -> io::Result<()> {
         self.0.set_cell_size(w, h)
+    }
+
+    fn set_kitty_clipboard(&mut self, supported: bool) {
+        self.0.set_kitty_clipboard(supported);
     }
 
     fn take_passthrough(&mut self) -> Vec<u8> {
@@ -398,6 +409,22 @@ impl TileNode {
         }
     }
 
+    fn set_kitty_clipboard(&mut self, supported: bool) {
+        match self {
+            TileNode::Leaf { projection, .. } => projection.set_kitty_clipboard(supported),
+            TileNode::Split { children, .. } => {
+                for child in children.iter_mut() {
+                    child.node.set_kitty_clipboard(supported);
+                }
+            }
+            TileNode::Tabs { pages, .. } => {
+                for page in pages.iter_mut() {
+                    page.projection.set_kitty_clipboard(supported);
+                }
+            }
+        }
+    }
+
     fn drain_passthrough(&mut self) -> Vec<u8> {
         match self {
             TileNode::Leaf { projection, .. } => projection.take_passthrough(),
@@ -462,7 +489,7 @@ impl TileNode {
     fn to_snapshot(&self) -> Option<SnapshotNode> {
         match self {
             TileNode::Leaf { id, projection } => {
-                let (cols, rows, state, scrollback, alternate_screen) =
+                let (cols, rows, state, scrollback, alternate_screen, mouse_capture) =
                     projection.0.state_snapshot();
                 Some(SnapshotNode::Leaf {
                     id: *id,
@@ -472,6 +499,7 @@ impl TileNode {
                     state,
                     scrollback,
                     alternate_screen,
+                    mouse_capture,
                 })
             }
             TileNode::Split {
@@ -507,7 +535,7 @@ impl TileNode {
                 let snap_pages: Vec<crate::protocol::TabPageSnapshot> = pages
                     .iter()
                     .map(|page| {
-                        let (cols, rows, state, scrollback, alternate_screen) =
+                        let (cols, rows, state, scrollback, alternate_screen, mouse_capture) =
                             page.projection.0.state_snapshot();
                         crate::protocol::TabPageSnapshot {
                             id: page.id,
@@ -517,6 +545,7 @@ impl TileNode {
                             state,
                             scrollback,
                             alternate_screen,
+                            mouse_capture,
                         }
                     })
                     .collect();
@@ -780,6 +809,7 @@ pub struct Scope {
     area: Rect,
     layout_revision: u64,
     cell_px: (u16, u16),
+    kitty_clipboard: bool,
 }
 
 fn default_shell_program() -> String {
@@ -844,6 +874,7 @@ impl Scope {
             area,
             layout_revision: 1,
             cell_px: (0, 0),
+            kitty_clipboard: false,
         };
         scope.resize(area)?;
         Ok(scope)
@@ -913,6 +944,15 @@ impl Scope {
             root.set_cell_pixels(w, h)?;
         }
         Ok(())
+    }
+
+    /// Updates whether the attached client's terminal supports Kitty's
+    /// `OSC 5522` clipboard protocol.
+    pub fn set_kitty_clipboard(&mut self, supported: bool) {
+        self.kitty_clipboard = supported;
+        if let Some(root) = &mut self.root {
+            root.set_kitty_clipboard(supported);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1070,7 +1110,13 @@ impl Scope {
     pub fn split_focused_with_spec(&mut self, dir: NavDirection, spec: &ScopeSpec) -> Result<()> {
         let Some(root) = &mut self.root else {
             let inner = pane_inner(self.area);
-            let projection = Projection::from_spec(spec, inner.width, inner.height, self.cell_px)?;
+            let projection = Projection::from_spec(
+                spec,
+                inner.width,
+                inner.height,
+                self.cell_px,
+                self.kitty_clipboard,
+            )?;
             let id = self.next_id;
             self.next_id += 1;
             self.root = Some(TileNode::Leaf { id, projection });
@@ -1081,7 +1127,13 @@ impl Scope {
         let new_id = self.next_id;
         self.next_id += 1;
 
-        let mut placeholder = Some(Projection::from_spec(spec, 1, 1, self.cell_px)?);
+        let mut placeholder = Some(Projection::from_spec(
+            spec,
+            1,
+            1,
+            self.cell_px,
+            self.kitty_clipboard,
+        )?);
         if root.split_leaf(self.focused_id, dir, new_id, &mut placeholder) {
             self.focused_id = new_id;
             self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -1094,7 +1146,13 @@ impl Scope {
     pub fn new_tab_with_spec(&mut self, spec: &ScopeSpec) -> Result<()> {
         let Some(root) = &mut self.root else {
             let inner = pane_inner(self.area);
-            let projection = Projection::from_spec(spec, inner.width, inner.height, self.cell_px)?;
+            let projection = Projection::from_spec(
+                spec,
+                inner.width,
+                inner.height,
+                self.cell_px,
+                self.kitty_clipboard,
+            )?;
             let id = self.next_id;
             self.next_id += 1;
             self.root = Some(TileNode::Leaf { id, projection });
@@ -1104,7 +1162,13 @@ impl Scope {
         let new_id = self.next_id;
         self.next_id += 1;
 
-        let mut placeholder = Some(Projection::from_spec(spec, 1, 1, self.cell_px)?);
+        let mut placeholder = Some(Projection::from_spec(
+            spec,
+            1,
+            1,
+            self.cell_px,
+            self.kitty_clipboard,
+        )?);
         if root.new_tab(self.focused_id, new_id, &mut placeholder) {
             self.focused_id = new_id;
             self.layout_revision = self.layout_revision.wrapping_add(1);

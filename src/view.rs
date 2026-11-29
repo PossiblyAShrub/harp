@@ -199,14 +199,19 @@ pub fn projection_position(
     )
 }
 
-/// Returns the terminal cell area used by the renderer for the visible projection.
-pub fn pane_content_rect(node: &SnapshotNode, area: Rect, id: usize) -> Option<Rect> {
+/// Returns the outer bordered area of the visible projection `id`.
+pub fn pane_outer_rect(node: &SnapshotNode, area: Rect, id: usize) -> Option<Rect> {
     find_pane(
         node,
         area,
         |_| true,
-        |node, area| (active_id(node) == Some(id)).then(|| Block::bordered().inner(area)),
+        |node, area| (active_id(node) == Some(id)).then_some(area),
     )
+}
+
+/// Returns the terminal cell area used by the renderer for the visible projection.
+pub fn pane_content_rect(node: &SnapshotNode, area: Rect, id: usize) -> Option<Rect> {
+    pane_outer_rect(node, area, id).map(|outer| Block::bordered().inner(outer))
 }
 
 fn stack_pages(node: &SnapshotNode) -> &[TabPageSnapshot] {
@@ -267,6 +272,7 @@ mod tests {
             state: Vec::new(),
             scrollback: Vec::new(),
             alternate_screen: false,
+            mouse_capture: false,
         }
     }
 
@@ -316,6 +322,7 @@ mod tests {
                     state: Vec::new(),
                     scrollback: Vec::new(),
                     alternate_screen: false,
+                    mouse_capture: false,
                 },
                 TabPageSnapshot {
                     id: 2,
@@ -325,6 +332,7 @@ mod tests {
                     state: Vec::new(),
                     scrollback: Vec::new(),
                     alternate_screen: false,
+                    mouse_capture: false,
                 },
             ],
             active: 1,
@@ -348,6 +356,7 @@ mod tests {
                 state: Vec::new(),
                 scrollback: Vec::new(),
                 alternate_screen: false,
+                mouse_capture: false,
             },
             passthrough: String::new(),
         };

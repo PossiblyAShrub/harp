@@ -23,6 +23,7 @@ pub enum Action {
     Detach,
     Paste,
     CopySelection,
+    EnterCopyMode,
     ScrollPage(i32),
 }
 
@@ -298,6 +299,14 @@ pub const MANAGING_BINDS: &[Binding] = &[
         },
     },
     Binding {
+        key: "c",
+        trigger: KeyTrigger::Exact(KeyCode::Char('c'), KeyModifiers::NONE),
+        node: KeyNode::Action {
+            label: "copy mode",
+            action: Action::EnterCopyMode,
+        },
+    },
+    Binding {
         key: "PgUp/Dn",
         trigger: KeyTrigger::PageNav,
         node: KeyNode::PageNav {
@@ -543,7 +552,9 @@ pub fn build_which_key_lines(bindings: &[Binding], width: u16) -> Vec<Line<'stat
 
     let col_gap = 2usize;
     let cell_width = (max_item_width + col_gap).min(width as usize).max(1);
-    let num_cols = ((width as usize + col_gap) / cell_width).max(1).min(items.len());
+    let num_cols = ((width as usize + col_gap) / cell_width)
+        .max(1)
+        .min(items.len());
 
     let mut lines = Vec::new();
     for chunk in items.chunks(num_cols) {
@@ -651,7 +662,10 @@ mod tests {
         state.handle_key(key(KeyCode::Char('m')));
         assert_eq!(state.breadcrumbs(), vec!["projection", "move"]);
 
-        assert_eq!(state.handle_key(key(KeyCode::Backspace)), KeyOutcome::SteppedBack);
+        assert_eq!(
+            state.handle_key(key(KeyCode::Backspace)),
+            KeyOutcome::SteppedBack
+        );
         assert_eq!(state.breadcrumbs(), vec!["projection"]);
 
         assert_eq!(state.handle_key(key(KeyCode::Esc)), KeyOutcome::Cancelled);

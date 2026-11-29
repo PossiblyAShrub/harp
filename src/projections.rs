@@ -290,6 +290,9 @@ pub struct ProjectionTerm {
     /// Character cell size in pixels, as reported by the real terminal. Used
     /// for the PTY's TIOCGWINSZ pixel size and to answer size queries.
     cell_px: Arc<Mutex<(u16, u16)>>,
+    /// Whether the attached client terminal supports Kitty's `OSC 5522`
+    /// clipboard protocol.
+    kitty_clipboard: Arc<AtomicBool>,
     /// Escape sequences waiting to be forwarded to the real terminal.
     passthrough: Arc<Mutex<Vec<u8>>>,
     /// Hash of the scrollback serialization from the last snapshot, used to
@@ -399,12 +402,14 @@ impl ProjectionTerm {
 
         let writer = Arc::new(Mutex::new(Some(writer)));
         let cell_px = Arc::new(Mutex::new((0u16, 0u16)));
+        let kitty_clipboard = Arc::new(AtomicBool::new(false));
         let passthrough = Arc::new(Mutex::new(Vec::new()));
         let parser_clone = Arc::clone(&parser);
         let exited_clone = Arc::clone(&exited);
         let revision_clone = Arc::clone(&revision);
         let writer_clone = Arc::clone(&writer);
         let cell_px_clone = Arc::clone(&cell_px);
+        let kitty_clipboard_clone = Arc::clone(&kitty_clipboard);
         let passthrough_clone = Arc::clone(&passthrough);
 
         thread::spawn(move || {
@@ -422,6 +427,7 @@ impl ProjectionTerm {
                 let mut passthrough = Vec::new();
                 let mut responses = Vec::new();
                 let cell_px = *cell_px_clone.lock().unwrap();
+                let kitty_clipboard = kitty_clipboard_clone.load(Ordering::Acquire);
                 let (size, cursor) = {
                     let parser = parser_clone.lock().unwrap();
                     (parser.screen().size(), parser.screen().cursor_position())
@@ -432,6 +438,7 @@ impl ProjectionTerm {
                     &mut passthrough,
                     &mut responses,
                     cell_px,
+                    kitty_clipboard,
                     size,
                     cursor,
                 );
@@ -488,6 +495,7 @@ impl ProjectionTerm {
             size: (cols, rows),
             program: program.to_string(),
             cell_px,
+            kitty_clipboard,
             passthrough,
             last_scrollback_hash: AtomicU64::new(u64::MAX),
         })
@@ -512,7 +520,7 @@ impl ProjectionTerm {
         self.revision.load(Ordering::Acquire)
     }
 
-    pub fn state_snapshot(&self) -> (u16, u16, Vec<u8>, Vec<u8>, bool) {
+    pub fn state_snapshot(&self) -> (u16, u16, Vec<u8>, Vec<u8>, bool, bool) {
         let mut parser = self.parser.lock().unwrap();
         let (rows, cols) = parser.screen().size();
         let state = parser.screen().state_formatted();
@@ -534,7 +542,15 @@ impl ProjectionTerm {
         };
 
         let alternate_screen = parser.screen().alternate_screen();
-        (cols, rows, state, scrollback, alternate_screen)
+        let mouse_capture = parser.screen().mouse_protocol_mode() != MouseProtocolMode::None;
+        (
+            cols,
+            rows,
+            state,
+            scrollback,
+            alternate_screen,
+            mouse_capture,
+        )
     }
 
     pub fn handle_event(&mut self, event: &Event) -> io::Result<()> {
@@ -612,6 +628,12 @@ impl ProjectionTerm {
         self.apply_pixel_size()
     }
 
+    /// Updates whether the client's terminal supports Kitty's `OSC 5522`
+    /// clipboard protocol.
+    pub fn set_kitty_clipboard(&mut self, supported: bool) {
+        self.kitty_clipboard.store(supported, Ordering::Release);
+    }
+
     fn apply_pixel_size(&mut self) -> io::Result<()> {
         let Some(master) = &self.master else {
             return Ok(());
@@ -686,6 +708,9 @@ struct PassthroughFilter {
     col: u16,
     saved_col: u16,
     last_cols: u16,
+    /// Accumulates decoded `text/*` bytes for an in-flight `OSC 5522` write
+    /// when the host terminal only supports `OSC 52` fallback.
+    osc5522_fallback_buf: Option<Vec<u8>>,
 }
 
 enum FilterState {
@@ -701,9 +726,28 @@ enum FilterState {
         buf: Vec<u8>,
         saw_esc: bool,
     },
-    /// Inside an OSC sequence; short sequences are buffered to inspect queries,
-    /// long ones stream straight through to the screen parser.
-    Osc {
+    /// Collecting the numeric OSC header (up to the first `;`) so clipboard
+    /// commands (`52;`, `5522;`) can be routed without a 64-byte size cap.
+    OscHeader {
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+    /// Inside an `OSC 52` sequence; collected in full until `BEL` or `ST` so
+    /// multi-read clipboard writes are emitted atomically to `passthrough`
+    /// without interleaving mid-sequence with `ratatui` frame draws.
+    Osc52 {
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+    /// Inside a Kitty `OSC 5522` clipboard packet (body after `5522;`).
+    Osc5522 {
+        buf: Vec<u8>,
+        saw_esc: bool,
+    },
+    /// Inside any other OSC sequence (`0;`, `2;`, `10;?`, ...); short sequences
+    /// are buffered to inspect queries, long ones stream straight through to
+    /// the screen parser.
+    OscOther {
         buf: Vec<u8>,
         streaming: bool,
         saw_esc: bool,
@@ -723,6 +767,7 @@ impl PassthroughFilter {
             col: 0,
             saved_col: 0,
             last_cols: 0,
+            osc5522_fallback_buf: None,
         }
     }
 
@@ -874,6 +919,7 @@ impl PassthroughFilter {
         passthrough: &mut Vec<u8>,
         responses: &mut Vec<u8>,
         cell_px: (u16, u16),
+        kitty_clipboard: bool,
         size: (u16, u16),
         cursor: (u16, u16),
     ) {
@@ -882,7 +928,16 @@ impl PassthroughFilter {
             self.col = self.col.min(size.1);
         }
         for &b in bytes {
-            self.feed_byte(b, screen, passthrough, responses, cell_px, size, cursor);
+            self.feed_byte(
+                b,
+                screen,
+                passthrough,
+                responses,
+                cell_px,
+                kitty_clipboard,
+                size,
+                cursor,
+            );
         }
     }
 
@@ -894,6 +949,7 @@ impl PassthroughFilter {
         passthrough: &mut Vec<u8>,
         responses: &mut Vec<u8>,
         cell_px: (u16, u16),
+        kitty_clipboard: bool,
         size: (u16, u16),
         cursor: (u16, u16),
     ) {
@@ -923,9 +979,8 @@ impl PassthroughFilter {
                     };
                 }
                 b']' => {
-                    self.state = FilterState::Osc {
-                        buf: Vec::new(),
-                        streaming: false,
+                    self.state = FilterState::OscHeader {
+                        buf: Vec::with_capacity(8),
                         saw_esc: false,
                     };
                 }
@@ -944,6 +999,7 @@ impl PassthroughFilter {
                         &params,
                         b,
                         cell_px,
+                        kitty_clipboard,
                         size,
                         cursor,
                         self.in_sync_update,
@@ -1002,7 +1058,127 @@ impl PassthroughFilter {
                     }
                 }
             }
-            FilterState::Osc {
+            FilterState::OscHeader { mut buf, saw_esc } => match (saw_esc, b) {
+                (true, b'\\') => {
+                    let body = buf.strip_suffix(b"\x1b").unwrap_or(&buf);
+                    screen.extend_from_slice(b"\x1b]");
+                    screen.extend_from_slice(body);
+                    screen.extend_from_slice(b"\x1b\\");
+                    self.state = FilterState::Normal;
+                }
+                (false, 0x07) => {
+                    screen.extend_from_slice(b"\x1b]");
+                    screen.extend_from_slice(&buf);
+                    screen.push(0x07);
+                    self.state = FilterState::Normal;
+                }
+                _ => {
+                    buf.push(b);
+                    let next_saw_esc = !saw_esc && b == 0x1b;
+                    if b == b';' {
+                        if buf == b"52;" {
+                            self.state = FilterState::Osc52 {
+                                buf,
+                                saw_esc: false,
+                            };
+                        } else if buf == b"5522;" {
+                            self.state = FilterState::Osc5522 {
+                                buf: Vec::new(),
+                                saw_esc: false,
+                            };
+                        } else {
+                            self.state = FilterState::OscOther {
+                                buf,
+                                streaming: false,
+                                saw_esc: false,
+                            };
+                        }
+                    } else if buf.len() > 16 {
+                        screen.extend_from_slice(b"\x1b]");
+                        screen.extend_from_slice(&buf);
+                        buf.clear();
+                        self.state = FilterState::OscOther {
+                            buf,
+                            streaming: true,
+                            saw_esc: next_saw_esc,
+                        };
+                    } else {
+                        self.state = FilterState::OscHeader {
+                            buf,
+                            saw_esc: next_saw_esc,
+                        };
+                    }
+                }
+            },
+            FilterState::Osc52 { mut buf, saw_esc } => {
+                const MAX_OSC52_LEN: usize = 64 * 1024 * 1024;
+                match (saw_esc, b) {
+                    (true, b'\\') => {
+                        let body = buf.strip_suffix(b"\x1b").unwrap_or(&buf);
+                        if !is_osc52_read_query(body) {
+                            passthrough.extend_from_slice(b"\x1b]");
+                            passthrough.extend_from_slice(body);
+                            passthrough.extend_from_slice(b"\x1b\\");
+                        }
+                        self.state = FilterState::Normal;
+                    }
+                    (false, 0x07) => {
+                        if !is_osc52_read_query(&buf) {
+                            passthrough.extend_from_slice(b"\x1b]");
+                            passthrough.extend_from_slice(&buf);
+                            passthrough.push(0x07);
+                        }
+                        self.state = FilterState::Normal;
+                    }
+                    _ => {
+                        if buf.len() < MAX_OSC52_LEN {
+                            buf.push(b);
+                        }
+                        let next_saw_esc = !saw_esc && b == 0x1b;
+                        self.state = FilterState::Osc52 {
+                            buf,
+                            saw_esc: next_saw_esc,
+                        };
+                    }
+                }
+            }
+            FilterState::Osc5522 { mut buf, saw_esc } => {
+                const MAX_OSC5522_PACKET: usize = 8 * 1024 * 1024;
+                match (saw_esc, b) {
+                    (true, b'\\') => {
+                        let body = buf.strip_suffix(b"\x1b").unwrap_or(&buf);
+                        handle_osc5522_packet(
+                            body,
+                            kitty_clipboard,
+                            &mut self.osc5522_fallback_buf,
+                            passthrough,
+                            responses,
+                        );
+                        self.state = FilterState::Normal;
+                    }
+                    (false, 0x07) => {
+                        handle_osc5522_packet(
+                            &buf,
+                            kitty_clipboard,
+                            &mut self.osc5522_fallback_buf,
+                            passthrough,
+                            responses,
+                        );
+                        self.state = FilterState::Normal;
+                    }
+                    _ => {
+                        if buf.len() < MAX_OSC5522_PACKET {
+                            buf.push(b);
+                        }
+                        let next_saw_esc = !saw_esc && b == 0x1b;
+                        self.state = FilterState::Osc5522 {
+                            buf,
+                            saw_esc: next_saw_esc,
+                        };
+                    }
+                }
+            }
+            FilterState::OscOther {
                 mut buf,
                 mut streaming,
                 saw_esc,
@@ -1015,14 +1191,14 @@ impl PassthroughFilter {
                             self.state = FilterState::Normal;
                         }
                         (false, 0x1b) => {
-                            self.state = FilterState::Osc {
+                            self.state = FilterState::OscOther {
                                 buf,
                                 streaming: true,
                                 saw_esc: true,
                             };
                         }
                         _ => {
-                            self.state = FilterState::Osc {
+                            self.state = FilterState::OscOther {
                                 buf,
                                 streaming: true,
                                 saw_esc: false,
@@ -1062,7 +1238,7 @@ impl PassthroughFilter {
                                 buf.clear();
                                 streaming = true;
                             }
-                            self.state = FilterState::Osc {
+                            self.state = FilterState::OscOther {
                                 buf,
                                 streaming,
                                 saw_esc: next_saw_esc,
@@ -1072,6 +1248,129 @@ impl PassthroughFilter {
                 }
             }
         }
+    }
+}
+
+/// True when `body` (starting with `52;`) is an `OSC 52` clipboard read query
+/// (`52;<where>;?`).
+fn is_osc52_read_query(body: &[u8]) -> bool {
+    let Some(rest) = body.strip_prefix(b"52;") else {
+        return false;
+    };
+    let Some(semi) = rest.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    &rest[semi + 1..] == b"?"
+}
+
+/// Processes a single Kitty `OSC 5522` packet (`body` after `5522;`):
+/// - When `kitty_clipboard` is enabled, forwards write/wdata/walias packets
+///   directly to the host terminal and answers the final `type=wdata` commit
+///   with `status=DONE` on the child PTY so tools like `kitten clipboard`
+///   complete without blocking.
+/// - When `kitty_clipboard` is disabled, translates `text/*` `OSC 5522` writes
+///   into a standard `OSC 52` write and still acknowledges `status=DONE`.
+fn handle_osc5522_packet(
+    body: &[u8],
+    kitty_clipboard: bool,
+    fallback_buf: &mut Option<Vec<u8>>,
+    passthrough: &mut Vec<u8>,
+    responses: &mut Vec<u8>,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+    let (meta_bytes, payload_bytes) = match body.iter().position(|&b| b == b';') {
+        Some(idx) => (&body[..idx], &body[idx + 1..]),
+        None => (body, &[][..]),
+    };
+
+    let mut typ: Option<&[u8]> = None;
+    let mut mime_b64: Option<&[u8]> = None;
+    let mut id_raw: Option<&[u8]> = None;
+
+    for pair in meta_bytes.split(|&b| b == b':') {
+        if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+            match &pair[..eq] {
+                b"type" => typ = Some(&pair[eq + 1..]),
+                b"mime" => mime_b64 = Some(&pair[eq + 1..]),
+                b"id" => id_raw = Some(&pair[eq + 1..]),
+                _ => {}
+            }
+        }
+    }
+
+    let id_suffix = sanitize_osc5522_id(id_raw);
+
+    match typ {
+        Some(b"write") => {
+            *fallback_buf = Some(Vec::new());
+            if kitty_clipboard {
+                passthrough.extend_from_slice(b"\x1b]5522;");
+                passthrough.extend_from_slice(body);
+                passthrough.extend_from_slice(b"\x1b\\");
+            }
+        }
+        Some(b"walias") => {
+            if kitty_clipboard {
+                passthrough.extend_from_slice(b"\x1b]5522;");
+                passthrough.extend_from_slice(body);
+                passthrough.extend_from_slice(b"\x1b\\");
+            }
+        }
+        Some(b"wdata") => {
+            let has_mime = mime_b64.is_some_and(|m| !m.is_empty());
+            if has_mime {
+                if kitty_clipboard {
+                    passthrough.extend_from_slice(b"\x1b]5522;");
+                    passthrough.extend_from_slice(body);
+                    passthrough.extend_from_slice(b"\x1b\\");
+                } else if let Some(buf) = fallback_buf.as_mut()
+                    && let Some(m_b64) = mime_b64
+                    && let Ok(mime_bytes) = BASE64.decode(m_b64)
+                    && (mime_bytes == b"text/plain" || mime_bytes.starts_with(b"text/"))
+                    && let Ok(decoded) = BASE64.decode(payload_bytes)
+                {
+                    buf.extend_from_slice(&decoded);
+                }
+            } else {
+                // Empty `mime` marks the end-of-transmission commit packet.
+                if kitty_clipboard {
+                    passthrough.extend_from_slice(b"\x1b]5522;");
+                    passthrough.extend_from_slice(body);
+                    passthrough.extend_from_slice(b"\x1b\\");
+                } else if let Some(bytes) = fallback_buf.take() {
+                    passthrough.extend_from_slice(&crate::clipboard::encode_osc52_write(&bytes));
+                }
+                responses.extend_from_slice(b"\x1b]5522;type=write:status=DONE");
+                responses.extend_from_slice(&id_suffix);
+                responses.extend_from_slice(b"\x1b\\");
+            }
+        }
+        Some(b"read") => {
+            responses.extend_from_slice(b"\x1b]5522;type=read:status=EPERM");
+            responses.extend_from_slice(&id_suffix);
+            responses.extend_from_slice(b"\x1b\\");
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_osc5522_id(id: Option<&[u8]>) -> Vec<u8> {
+    let Some(raw) = id else {
+        return Vec::new();
+    };
+    let clean: Vec<u8> = raw
+        .iter()
+        .copied()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'.'))
+        .collect();
+    if clean.is_empty() {
+        Vec::new()
+    } else {
+        let mut out = Vec::with_capacity(4 + clean.len());
+        out.extend_from_slice(b":id=");
+        out.extend_from_slice(&clean);
+        out
     }
 }
 
@@ -1231,6 +1530,7 @@ fn device_query_response(
     params: &[u8],
     final_byte: u8,
     cell_px: (u16, u16),
+    kitty_clipboard: bool,
     size: (u16, u16),
     cursor: (u16, u16),
     in_sync_update: bool,
@@ -1272,6 +1572,11 @@ fn device_query_response(
         }
         // CSI ? 2027 $ p: DECRQM for grapheme clustering (not supported by vt100).
         (b"?2027$", b'p') => Some(b"\x1b[?2027;0$y".to_vec()),
+        // CSI ? 5522 $ p: DECRQM for Kitty clipboard protocol.
+        (b"?5522$", b'p') => {
+            let state = if kitty_clipboard { 2 } else { 0 };
+            Some(format!("\x1b[?5522;{state}$y").into_bytes())
+        }
         // CSI ? u: kitty keyboard protocol query -> disabled.
         (b"?", b'u') => Some(b"\x1b[?0u".to_vec()),
         _ => None,
@@ -1943,8 +2248,8 @@ mod tests {
     fn scrollback_snapshot_skips_resending_unchanged_history() {
         let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new("/").to_path_buf());
         let term = ProjectionTerm::with_command(20, 4, "true", &cwd).unwrap();
-        let (_, _, _, first, _) = term.state_snapshot();
-        let (_, _, _, second, _) = term.state_snapshot();
+        let (_, _, _, first, _, _) = term.state_snapshot();
+        let (_, _, _, second, _, _) = term.state_snapshot();
         // "true" writes nothing, but the first snapshot still pads the
         // (empty) history; the second must report no change.
         assert!(!first.is_empty());
@@ -1954,6 +2259,15 @@ mod tests {
     fn feed_split(
         chunks: &[&[u8]],
         cell_px: (u16, u16),
+        size: (u16, u16),
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        feed_split_with_clipboard(chunks, cell_px, false, size)
+    }
+
+    fn feed_split_with_clipboard(
+        chunks: &[&[u8]],
+        cell_px: (u16, u16),
+        kitty_clipboard: bool,
         size: (u16, u16),
     ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let mut filter = PassthroughFilter::new();
@@ -1967,6 +2281,7 @@ mod tests {
                 &mut passthrough,
                 &mut responses,
                 cell_px,
+                kitty_clipboard,
                 size,
                 (0, 0),
             );
@@ -2135,7 +2450,7 @@ printf 'RESP:%s\n' "$r"
         // The cell-size query must have been answered back into the pty: the
         // child's read loop only finishes once it sees a response ending in
         // 't', and it then prints RESP:.
-        let (_, _, state, _, _) = term.state_snapshot();
+        let (_, _, state, _, _, _) = term.state_snapshot();
         let mut parser = vt100::Parser::new(24, 80, 0);
         parser.process(&state);
         let contents = parser.screen().contents();
@@ -2209,9 +2524,56 @@ printf 'RESP:%s\n' "$r"
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(term.title(), "Debug Log");
 
-        let (_, _, state, _, _) = term.state_snapshot();
+        let (_, _, state, _, _, _) = term.state_snapshot();
         let mut parser = vt100::Parser::new(10, 40, 0);
         parser.process(&state);
         assert!(parser.screen().contents().contains("hello builtin"));
+    }
+
+    #[test]
+    fn passthrough_filter_forwards_osc52_writes_of_any_size_and_ignores_reads() {
+        // Short BEL-terminated OSC 52 write (e.g. `printf '\033]52;c;%s\a' ...`).
+        let short = b"\x1b]52;c;SGVsbG8=\x07";
+        let (screen, passthrough, responses) = feed_split(&[short], (12, 24), (24, 80));
+        assert!(screen.is_empty());
+        assert!(responses.is_empty());
+        assert_eq!(passthrough, short);
+
+        // Large (> 64 bytes) ST-terminated OSC 52 write split across reads.
+        let mut big = b"\x1b]52;c;".to_vec();
+        big.extend_from_slice(&b"QUJD".repeat(200));
+        big.extend_from_slice(b"\x1b\\");
+        let chunks: Vec<&[u8]> = big.chunks(17).collect();
+        let (screen, passthrough, _) = feed_split(&chunks, (12, 24), (24, 80));
+        assert!(screen.is_empty());
+        assert_eq!(passthrough, big);
+
+        // OSC 52 read query (`?`) is swallowed so it never leaks to host stdin.
+        let (screen, passthrough, _) = feed_split(&[b"\x1b]52;c;?\x07"], (12, 24), (24, 80));
+        assert!(screen.is_empty());
+        assert!(passthrough.is_empty());
+    }
+
+    #[test]
+    fn passthrough_filter_forwards_osc5522_or_translates_fallback() {
+        let write_seq = crate::clipboard::encode_osc5522_write(b"kitty-clip");
+        let chunks: Vec<&[u8]> = write_seq.chunks(13).collect();
+
+        // Host supports Kitty OSC 5522 -> forwarded verbatim + DONE reply to child.
+        let (screen, passthrough, responses) =
+            feed_split_with_clipboard(&chunks, (12, 24), true, (24, 80));
+        assert!(screen.is_empty());
+        assert_eq!(passthrough, write_seq);
+        assert_eq!(responses, b"\x1b]5522;type=write:status=DONE\x1b\\");
+
+        // Host does NOT support Kitty OSC 5522 -> translated to OSC 52 + DONE reply.
+        let (screen, passthrough, responses) =
+            feed_split_with_clipboard(&chunks, (12, 24), false, (24, 80));
+        assert!(screen.is_empty());
+        assert_eq!(
+            passthrough,
+            crate::clipboard::encode_osc52_write(b"kitty-clip")
+        );
+        assert_eq!(responses, b"\x1b]5522;type=write:status=DONE\x1b\\");
     }
 }

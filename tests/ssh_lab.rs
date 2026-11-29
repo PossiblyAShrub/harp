@@ -58,6 +58,15 @@ fn ssh_remote_scope_create_echo_and_persist() {
 
     t.send("echo lab-host-$(uname -n)\r");
     t.wait_for(|s| s.contains("lab-host-devbox"), Duration::from_secs(5));
+
+    // Verify OSC 52 clipboard writes emitted on remote devbox pass all the way
+    // through the encrypted SSH tunnel to laptop's host terminal.
+    t.send("printf 'remote-osc52-ok' | base64 -w0 | xargs -I{} printf '\\033]52;c;%s\\a' '{}'\r");
+    t.wait_for_raw(
+        b"\x1b]52;c;cmVtb3RlLW9zYzUyLW9r\x07",
+        Duration::from_secs(5),
+    );
+
     t.detach_harp();
     drop(t);
 

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crossterm::event::Event;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SplitDir {
@@ -85,6 +85,9 @@ pub struct TabPageSnapshot {
     pub scrollback: Vec<u8>,
     /// Whether the application is using the alternate screen buffer.
     pub alternate_screen: bool,
+    /// Whether the application has enabled terminal mouse event reporting.
+    #[serde(default)]
+    pub mouse_capture: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +108,9 @@ pub enum SnapshotNode {
         scrollback: Vec<u8>,
         /// Whether the application is using the alternate screen buffer.
         alternate_screen: bool,
+        /// Whether the application has enabled terminal mouse event reporting.
+        #[serde(default)]
+        mouse_capture: bool,
     },
     Split {
         direction: SplitDir,
@@ -136,11 +142,14 @@ pub enum ClientMsg {
         protocol: u32,
         version: String,
     },
-    /// Reports the real terminal's character cell size in pixels so the server
-    /// can report pixel sizes through TIOCGWINSZ and answer size queries.
+    /// Reports the real terminal's character cell size in pixels and clipboard
+    /// capabilities so the server can report pixel sizes through TIOCGWINSZ and
+    /// answer terminal capability queries accurately.
     SetPixelSize {
         cell_w: u16,
         cell_h: u16,
+        #[serde(default)]
+        kitty_clipboard: bool,
     },
     ListScopes,
     ListHosts,
