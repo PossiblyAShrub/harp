@@ -1,0 +1,4 @@
+#!/usr/bin/env ysh
+# Generate assets/demo.gif using the Kitty + Xvfb E2E test bench.
+
+cargo test --release --test record_demo -- --ignored --nocapture --test-threads=1 @ARGV

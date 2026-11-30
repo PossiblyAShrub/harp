@@ -2,6 +2,8 @@
 
 Harp is a next generation terminal multiplexer.
 
+![Harp Demo](assets/demo.gif)
+
 Harp supports:
 - Managing multiple local and remote sessions seamlessly
 - Session persistance
