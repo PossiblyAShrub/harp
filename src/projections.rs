@@ -837,6 +837,9 @@ impl PassthroughFilter {
                     self.col = ((self.col / 8) + 1).saturating_mul(8).min(max_col);
                 }
             }
+            b'Z' => {
+                self.col = cbt_target_col(self.col, params, cols);
+            }
             b'b' if self.last_char.is_some() => {
                 let cap = usize::from(cols).clamp(256, 4096);
                 let count = (parse_csi_u16(params).unwrap_or(1).max(1) as usize).min(cap);
@@ -1016,11 +1019,13 @@ impl PassthroughFilter {
                         if clears_pending_wrap {
                             self.clear_pending_wrap(cols, screen);
                         }
+                        let prev_col = self.col;
                         self.update_col_for_csi(&params, b, cols);
                         emit_translated_csi(
                             &params,
                             b,
                             size,
+                            prev_col,
                             self.last_char
                                 .as_ref()
                                 .map(|c| &c[..usize::from(self.last_char_len)]),
@@ -1375,12 +1380,13 @@ fn sanitize_osc5522_id(id: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// Translates CSI sequences that `vt100` does not implement (HPA, HVP, REP,
-/// CHT, and colon-separated or extended SGR parameters) into equivalent
+/// CHT, CBT, and colon-separated or extended SGR parameters) into equivalent
 /// sequences `vt100` understands so modern TUIs render accurately.
 fn emit_translated_csi(
     params: &[u8],
     final_byte: u8,
     size: (u16, u16),
+    prev_col: u16,
     last_char: Option<&[u8]>,
     screen: &mut Vec<u8>,
 ) {
@@ -1414,6 +1420,11 @@ fn emit_translated_csi(
                 screen.push(b'\t');
             }
         }
+        // CBT (`CSI n Z`): cursor backward tabulation `n` times -> CHA (`CSI c G`).
+        b'Z' => {
+            let target = cbt_target_col(prev_col, params, size.1);
+            screen.extend_from_slice(format!("\x1b[{}G", target + 1).as_bytes());
+        }
         // SGR (`CSI ... m`): normalize colon subparameters and strip
         // unsupported codes (like 9/29/58/59) that cause vt100 to abort the
         // rest of the SGR sequence.
@@ -1426,6 +1437,19 @@ fn emit_translated_csi(
             screen.push(final_byte);
         }
     }
+}
+
+fn cbt_target_col(col: u16, params: &[u8], cols: u16) -> u16 {
+    if cols == 0 {
+        return 0;
+    }
+    let cur = col.min(cols - 1);
+    if cur == 0 {
+        return 0;
+    }
+    let count = parse_csi_u16(params).unwrap_or(1).max(1);
+    let tab_idx = (cur - 1) / 8;
+    tab_idx.saturating_sub(count - 1) * 8
 }
 
 fn parse_csi_u16(params: &[u8]) -> Option<u16> {
@@ -2308,6 +2332,34 @@ mod tests {
         assert_eq!(x_cell.contents(), "X");
         assert_eq!(x_cell.fgcolor(), vt100::Color::Rgb(10, 20, 30));
         assert!(x_cell.underline());
+    }
+
+    #[test]
+    fn passthrough_filter_translates_cbt_backward_tab() {
+        // Start at 1-based col 26 (0-based 25), `\x1b[Z` -> col 24 (1-based 25),
+        // `\x1b[2Z` from col 25 -> col 16 (25 -> 24 -> 16), `\x1b[Z` from col 1 -> col 0.
+        let (screen, _, _) = feed_split(
+            &[b"\x1b[26GA\x1b[ZB\x1b[2ZC\x1b[1GD\x1b[ZE"],
+            (10, 20),
+            (24, 80),
+        );
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(&screen);
+        let s = parser.screen();
+        // 'A' at col 25, then CBT 1 from col 26 -> col 24 ('B'), then CBT 2 from col 25 -> col 16 ('C').
+        assert_eq!(s.cell(0, 25).unwrap().contents(), "A");
+        assert_eq!(s.cell(0, 24).unwrap().contents(), "B");
+        assert_eq!(s.cell(0, 16).unwrap().contents(), "C");
+        // 'D' at col 0 advances to col 1, then CBT 1 from col 1 -> col 0 overwrites 'D' with 'E'.
+        assert_eq!(s.cell(0, 0).unwrap().contents(), "E");
+
+        // CBT from pending wrap on an 80-column screen (cursor at col 80 -> 79 -> 72).
+        let mut input = vec![b'x'; 80];
+        input.extend_from_slice(b"\x1b[Z!");
+        let (screen, _, _) = feed_split(&[&input], (10, 20), (24, 80));
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(&screen);
+        assert_eq!(parser.screen().cell(0, 72).unwrap().contents(), "!");
     }
 
     #[test]

@@ -548,3 +548,56 @@ fn pty_fallback_uses_osc52_when_terminal_lacks_kitty_5522() {
     let _ = server.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn real_kitty_cbt_backward_tab_renders_tui_updates() {
+    if !has_real_kitty_tools() {
+        eprintln!("skipping real_kitty test: Xvfb/kitty/xdotool/xclip not found");
+        return;
+    }
+
+    let h = RealKittyHarness::spawn(100, 30);
+
+    // Write a small TUI script that reproduces the CSI Z (CBT) + synchronized
+    // update cursor-positioning pattern used by modern TUI apps (e.g. `agy`).
+    let tui_app = h.dir().join("cbt_tui.py");
+    fs::write(
+        &tui_app,
+        r#"import sys, time
+
+# 1. Print "user@example.com" at cols 14..30, move down 6 rows to col 33,
+#    then CSI Z (CBT 1) back to col 32 and print " (Google AI Pro)".
+sys.stdout.write("\x1b[2J\x1b[H")
+sys.stdout.write("\x1b[1;15Huser@example.com")
+sys.stdout.write("\r\n" * 6)
+sys.stdout.write("\x1b[34G")
+sys.stdout.write("\x1b[?2026h\x1b[6A\x1b[Z (Google AI Pro)\x1b[?2026l")
+
+# 2. Prompt line (>60 chars) interrupted mid-typing by a status bar update + `\x1b[2A\x1b[3Z`.
+prompt = "> This is a long test prompt that is definitely more than sixty characters long!"
+sys.stdout.write("\x1b[10;1H" + prompt[:41])
+sys.stdout.write("\x1b[?2026h\r\n\r\n\t\t\t\t\t\t\t auto\x1b[2A\x1b[3Z\x1b[?2026l")
+# 7 tabs + " auto" = col 61 -> 3 backward tabs: 61 -> 56 -> 48 -> 40; advance 1 to col 41.
+sys.stdout.write("\x1b[1C" + prompt[41:])
+sys.stdout.write("\x1b[12;1HCBT_RENDER_DONE\r\n")
+sys.stdout.flush()
+time.sleep(5)
+"#,
+    )
+    .unwrap();
+
+    h.key("Return");
+    h.wait_for(|s| s.contains("INTERACTING"), Duration::from_secs(5));
+
+    h.send_text(&format!("python3 {}\r", tui_app.display()));
+    let screen = h.wait_for(|s| s.contains("CBT_RENDER_DONE"), Duration::from_secs(5));
+
+    assert!(
+        screen.contains("user@example.com   (Google AI Pro)"),
+        "expected CSI Z to align header without extra spaces; screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("> This is a long test prompt that is definitely more than sixty characters long!"),
+        "expected CSI 3Z to preserve prompt without missing characters; screen:\n{screen}"
+    );
+}
