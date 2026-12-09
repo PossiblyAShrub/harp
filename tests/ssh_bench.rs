@@ -137,11 +137,7 @@ fn bench_connect_and_attach_latency() {
         let t3 = Instant::now();
         t_warm.send("\r");
         t_warm.wait_for(
-            |s| {
-                !s.contains("Resume or Create Scope")
-                    && !s.contains("Switch Scope")
-                    && s.contains("c: copy selection")
-            },
+            |s| s.contains("MANAGING") && s.contains('#'),
             Duration::from_secs(15),
         );
         let attach_ms = t3.elapsed().as_secs_f64() * 1000.0;

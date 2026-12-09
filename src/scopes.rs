@@ -1230,55 +1230,41 @@ fn find_neighbor(
     current: Rect,
     dir: NavDirection,
 ) -> Option<usize> {
-    let mut best: Option<(usize, (bool, u16, u16, std::cmp::Reverse<u16>))> = None;
+    rects
+        .iter()
+        .filter(|&&(id, _, _)| id != current_id)
+        .filter_map(|&(id, cand, _)| {
+            let (primary, (a_start, a_len, b_start, b_len)) = match dir {
+                NavDirection::Right => (
+                    cand.x.checked_sub(current.x.saturating_add(current.width))?,
+                    (current.y, current.height, cand.y, cand.height),
+                ),
+                NavDirection::Left => (
+                    current.x.checked_sub(cand.x.saturating_add(cand.width))?,
+                    (current.y, current.height, cand.y, cand.height),
+                ),
+                NavDirection::Down => (
+                    cand.y.checked_sub(current.y.saturating_add(current.height))?,
+                    (current.x, current.width, cand.x, cand.width),
+                ),
+                NavDirection::Up => (
+                    current.y.checked_sub(cand.y.saturating_add(cand.height))?,
+                    (current.x, current.width, cand.x, cand.width),
+                ),
+            };
 
-    for &(id, cand, _) in rects {
-        if id == current_id {
-            continue;
-        }
-
-        let (primary, (a_start, a_len, b_start, b_len)) = match dir {
-            NavDirection::Right => {
-                let Some(gap) = cand.x.checked_sub(current.x.saturating_add(current.width)) else {
-                    continue;
-                };
-                (gap, (current.y, current.height, cand.y, cand.height))
-            }
-            NavDirection::Left => {
-                let Some(gap) = current.x.checked_sub(cand.x.saturating_add(cand.width)) else {
-                    continue;
-                };
-                (gap, (current.y, current.height, cand.y, cand.height))
-            }
-            NavDirection::Down => {
-                let Some(gap) = cand.y.checked_sub(current.y.saturating_add(current.height)) else {
-                    continue;
-                };
-                (gap, (current.x, current.width, cand.x, cand.width))
-            }
-            NavDirection::Up => {
-                let Some(gap) = current.y.checked_sub(cand.y.saturating_add(cand.height)) else {
-                    continue;
-                };
-                (gap, (current.x, current.width, cand.x, cand.width))
-            }
-        };
-
-        let a_end = a_start.saturating_add(a_len);
-        let b_end = b_start.saturating_add(b_len);
-        let overlap = a_end.min(b_end).saturating_sub(a_start.max(b_start));
-        let gap = if overlap > 0 {
-            0
-        } else {
-            a_start.max(b_start) - a_end.min(b_end)
-        };
-        let score = (overlap == 0, primary, gap, std::cmp::Reverse(overlap));
-        if best.is_none_or(|(_, best_score)| score < best_score) {
-            best = Some((id, score));
-        }
-    }
-
-    best.map(|(id, _)| id)
+            let a_end = a_start.saturating_add(a_len);
+            let b_end = b_start.saturating_add(b_len);
+            let overlap = a_end.min(b_end).saturating_sub(a_start.max(b_start));
+            let gap = if overlap > 0 {
+                0
+            } else {
+                a_start.max(b_start) - a_end.min(b_end)
+            };
+            Some((id, (overlap == 0, primary, gap, std::cmp::Reverse(overlap))))
+        })
+        .min_by_key(|&(_, score)| score)
+        .map(|(id, _)| id)
 }
 
 #[cfg(test)]
