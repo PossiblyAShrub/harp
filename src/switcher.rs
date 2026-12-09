@@ -180,8 +180,12 @@ impl ScopeSwitcher {
         for (idx, key) in self.layout.order.iter().enumerate() {
             positions.entry(key.as_str()).or_insert(idx);
         }
-        self.scopes
-            .sort_by_key(|s| positions.get(scope_key(s).as_str()).copied().unwrap_or(usize::MAX));
+        self.scopes.sort_by_key(|s| {
+            positions
+                .get(scope_key(s).as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
     }
 
     fn save_layout(&mut self) -> Result<(), String> {
@@ -211,7 +215,10 @@ impl ScopeSwitcher {
 
     fn folder_index_for(&self, scope: &ScopeInfo) -> Option<usize> {
         let key = scope_key(scope);
-        self.layout.folders.iter().position(|f| f.scopes.contains(&key))
+        self.layout
+            .folders
+            .iter()
+            .position(|f| f.scopes.contains(&key))
     }
 
     fn folder_scope_entries(&self, folder_idx: usize) -> Vec<(usize, &ScopeInfo)> {
@@ -356,9 +363,7 @@ impl ScopeSwitcher {
     fn handle_move_key(&mut self, key: KeyEvent) -> SwitcherAction {
         let folders_len = self.layout.folders.len();
         let SwitcherMode::Move {
-            target,
-            number_buf,
-            ..
+            target, number_buf, ..
         } = &mut self.mode
         else {
             return SwitcherAction::None;
@@ -380,9 +385,7 @@ impl ScopeSwitcher {
                     *target = n;
                 }
             }
-            KeyCode::Char(ch)
-                if ch.is_ascii_digit() && key.modifiers == KeyModifiers::NONE =>
-            {
+            KeyCode::Char(ch) if ch.is_ascii_digit() && key.modifiers == KeyModifiers::NONE => {
                 number_buf.push(ch);
                 if let Ok(n) = number_buf.parse::<usize>()
                     && n <= folders_len
@@ -814,9 +817,7 @@ impl ScopeSwitcher {
             SwitcherMode::NewFolder { .. } => " New Scope Folder ".to_string(),
             SwitcherMode::Search { .. } => " Find Scope ".to_string(),
             SwitcherMode::Move {
-                scopes,
-                number_buf,
-                ..
+                scopes, number_buf, ..
             } => {
                 let base = if scopes.len() > 1 {
                     "Move Scopes"
@@ -872,14 +873,20 @@ impl ScopeSwitcher {
                 )
                 .split(area);
                 let block = Block::bordered()
-                    .title(format!(" Search ({}/{}) ", matches.len(), self.scopes.len()))
+                    .title(format!(
+                        " Search ({}/{}) ",
+                        matches.len(),
+                        self.scopes.len()
+                    ))
                     .border_style(Style::default().fg(Color::Cyan));
                 let inner = block.inner(chunks[0]);
                 block.render(chunks[0], buf);
                 Paragraph::new(Line::from(vec![
                     Span::styled(
                         "/ ",
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(query.as_str()),
                     Span::styled(" ", Style::default().fg(Color::Black).bg(Color::White)),
@@ -899,11 +906,9 @@ impl ScopeSwitcher {
                     .enumerate()
                     .map(|(ri, &si)| {
                         let s = &self.scopes[si];
-                        let prefix = self
-                            .folder_index_for(s)
-                            .map_or_else(String::new, |fi| {
-                                format!("{}/", self.layout.folders[fi].name)
-                            });
+                        let prefix = self.folder_index_for(s).map_or_else(String::new, |fi| {
+                            format!("{}/", self.layout.folders[fi].name)
+                        });
                         styled_list_item(
                             self.format_scope_label(s, &prefix),
                             ri == *selected,
@@ -978,10 +983,7 @@ impl ScopeSwitcher {
                                 )
                             }
                             VisibleRow::FolderScope(fi, si) => {
-                                let n = folder_nums
-                                    .entry(fi)
-                                    .and_modify(|x| *x += 1)
-                                    .or_insert(1);
+                                let n = folder_nums.entry(fi).and_modify(|x| *x += 1).or_insert(1);
                                 let s = &self.scopes[si];
                                 let fg = if self.marked_scopes.contains(&scope_key(s)) {
                                     Color::Yellow

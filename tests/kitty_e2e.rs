@@ -597,7 +597,9 @@ time.sleep(5)
         "expected CSI Z to align header without extra spaces; screen:\n{screen}"
     );
     assert!(
-        screen.contains("> This is a long test prompt that is definitely more than sixty characters long!"),
+        screen.contains(
+            "> This is a long test prompt that is definitely more than sixty characters long!"
+        ),
         "expected CSI 3Z to preserve prompt without missing characters; screen:\n{screen}"
     );
 }
