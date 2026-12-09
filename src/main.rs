@@ -1607,18 +1607,14 @@ impl App {
                         }
                         Event::Mouse(mouse_event) => {
                             let pane_area = self.current_pane_area();
-                            let forward = self
-                                .snapshot
-                                .as_ref()
-                                .and_then(|snap| {
-                                    pane_at(
-                                        &snap.root,
-                                        pane_area,
-                                        mouse_event.column,
-                                        mouse_event.row,
-                                    )
+                            let pos = Position::new(mouse_event.column, mouse_event.row);
+                            let forward = self.snapshot.as_ref().is_some_and(|snap| {
+                                pane_at(&snap.root, pane_area, pos.x, pos.y).is_some_and(|id| {
+                                    self.pane_captures_mouse(id)
+                                        && pane_content_rect(&snap.root, pane_area, id)
+                                            .is_some_and(|content| content.contains(pos))
                                 })
-                                .is_some_and(|id| self.pane_captures_mouse(id));
+                            });
                             if forward {
                                 self.forward_event(event)?;
                             }

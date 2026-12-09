@@ -172,15 +172,8 @@ impl TileNode {
                 }
 
                 let moving = pages.remove(index).into_leaf();
-                let remainder = match pages.len() {
-                    0 => None,
-                    1 => pages.pop().map(TabPage::into_leaf),
-                    _ => {
-                        let active = (active - usize::from(index < active)).min(pages.len() - 1);
-                        Some(Self::Tabs { pages, active })
-                    }
-                };
-                (remainder, Some(moving))
+                let active = active - usize::from(index < active);
+                (Self::from_tabs(pages, active), Some(moving))
             }
             Self::Split {
                 direction,
@@ -203,13 +196,13 @@ impl TileNode {
                 if let Some(node) = remainder {
                     children.insert(index, TileChild { constraint, node });
                 }
-                let remainder = if moving.is_some() && children.len() == 1 {
-                    children.pop().map(|child| child.node)
-                } else {
-                    Some(Self::Split {
+                let remainder = match children.len() {
+                    0 => None,
+                    1 => children.pop().map(|child| child.node),
+                    _ => Some(Self::Split {
                         direction,
                         children,
-                    })
+                    }),
                 };
                 (remainder, moving)
             }
@@ -260,6 +253,17 @@ impl TileNode {
                 Self::split_pair(existing, moving, direction)
             }
         };
+    }
+
+    fn from_tabs(mut pages: Vec<TabPage>, active: usize) -> Option<Self> {
+        match pages.len() {
+            0 => None,
+            1 => pages.pop().map(TabPage::into_leaf),
+            len => Some(Self::Tabs {
+                pages,
+                active: active.min(len - 1),
+            }),
+        }
     }
 
     fn into_pages(self) -> (Vec<TabPage>, usize) {
@@ -569,80 +573,55 @@ impl TileNode {
         new_id: usize,
         new_projection: &mut Option<Projection>,
     ) -> bool {
-        match self {
-            TileNode::Leaf { id, .. } => {
-                if *id == target_id
-                    && let Some(proj) = new_projection.take()
-                {
-                    let existing = std::mem::replace(
-                        self,
-                        TileNode::Split {
-                            direction: dir.axis(),
-                            children: Vec::new(),
-                        },
-                    );
-                    let new_leaf = TileNode::Leaf {
-                        id: new_id,
-                        projection: proj,
-                    };
-                    *self = Self::split_pair(existing, new_leaf, dir);
-                    true
-                } else {
-                    false
-                }
-            }
-            TileNode::Split {
-                direction,
-                children,
-            } => {
-                if *direction == dir.axis()
-                    && let Some(pos) = children.iter().position(
-                        |c| matches!(c.node, TileNode::Leaf { id, .. } if id == target_id),
-                    )
-                    && let Some(proj) = new_projection.take()
-                {
-                    let insert_idx = if dir.insert_before() { pos } else { pos + 1 };
-                    children.insert(
-                        insert_idx,
-                        TileChild {
-                            constraint: Constraint::Fill(1),
-                            node: TileNode::Leaf {
-                                id: new_id,
-                                projection: proj,
-                            },
-                        },
-                    );
-                    return true;
-                }
-
-                children.iter_mut().any(|child| {
-                    child
-                        .node
-                        .split_leaf(target_id, dir, new_id, new_projection)
+        if let TileNode::Split {
+            direction,
+            children,
+        } = self
+        {
+            if *direction == dir.axis()
+                && let Some(pos) = children.iter().position(|c| {
+                    !matches!(c.node, TileNode::Split { .. }) && c.node.pane(target_id).is_some()
                 })
-            }
-            TileNode::Tabs { pages, .. } => {
-                if pages.iter().any(|p| p.id == target_id)
-                    && let Some(proj) = new_projection.take()
-                {
-                    let existing = std::mem::replace(
-                        self,
-                        TileNode::Split {
-                            direction: dir.axis(),
-                            children: Vec::new(),
+                && let Some(proj) = new_projection.take()
+            {
+                let insert_idx = if dir.insert_before() { pos } else { pos + 1 };
+                children.insert(
+                    insert_idx,
+                    TileChild {
+                        constraint: Constraint::Fill(1),
+                        node: TileNode::Leaf {
+                            id: new_id,
+                            projection: proj,
                         },
-                    );
-                    let new_leaf = TileNode::Leaf {
-                        id: new_id,
-                        projection: proj,
-                    };
-                    *self = Self::split_pair(existing, new_leaf, dir);
-                    true
-                } else {
-                    false
-                }
+                    },
+                );
+                return true;
             }
+            return children.iter_mut().any(|child| {
+                child
+                    .node
+                    .split_leaf(target_id, dir, new_id, new_projection)
+            });
         }
+
+        if self.pane(target_id).is_some()
+            && let Some(proj) = new_projection.take()
+        {
+            let existing = std::mem::replace(
+                self,
+                TileNode::Split {
+                    direction: dir.axis(),
+                    children: Vec::new(),
+                },
+            );
+            let new_leaf = TileNode::Leaf {
+                id: new_id,
+                projection: proj,
+            };
+            *self = Self::split_pair(existing, new_leaf, dir);
+            return true;
+        }
+        false
     }
 
     fn new_tab(
@@ -776,24 +755,11 @@ impl TileNode {
                 }
             }
             TileNode::Tabs { pages, active } => {
-                let mut i = 0;
-                while i < pages.len() {
-                    if pages[i].projection.is_exited() {
-                        pages.remove(i);
-                        changed = true;
-                    } else {
-                        i += 1;
-                    }
-                }
-
-                if pages.is_empty() {
-                    *node_opt = None;
+                let before = pages.len();
+                pages.retain(|p| !p.projection.is_exited());
+                if pages.len() != before {
+                    *node_opt = Self::from_tabs(std::mem::take(pages), *active);
                     return Ok(true);
-                }
-
-                if *active >= pages.len() {
-                    *active = pages.len() - 1;
-                    changed = true;
                 }
             }
         }
@@ -1258,69 +1224,55 @@ pub fn pane_inner(rect: Rect) -> Rect {
     Block::bordered().inner(rect)
 }
 
-fn interval_distance(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> u16 {
-    let a_end = a_start.saturating_add(a_len);
-    let b_end = b_start.saturating_add(b_len);
-    if a_end <= b_start {
-        b_start - a_end
-    } else {
-        a_start.saturating_sub(b_end)
-    }
-}
-
 fn find_neighbor(
     rects: &[(usize, Rect, bool)],
     current_id: usize,
     current: Rect,
     dir: NavDirection,
 ) -> Option<usize> {
-    let mut best: Option<(usize, (bool, u16, u16))> = None;
+    let mut best: Option<(usize, (bool, u16, u16, std::cmp::Reverse<u16>))> = None;
 
     for &(id, cand, _) in rects {
         if id == current_id {
             continue;
         }
 
-        let (primary, secondary) = match dir {
+        let (primary, (a_start, a_len, b_start, b_len)) = match dir {
             NavDirection::Right => {
-                if cand.x < current.x.saturating_add(current.width) {
+                let Some(gap) = cand.x.checked_sub(current.x.saturating_add(current.width)) else {
                     continue;
-                }
-                (
-                    cand.x - current.x.saturating_add(current.width),
-                    interval_distance(current.y, current.height, cand.y, cand.height),
-                )
+                };
+                (gap, (current.y, current.height, cand.y, cand.height))
             }
             NavDirection::Left => {
-                if cand.x.saturating_add(cand.width) > current.x {
+                let Some(gap) = current.x.checked_sub(cand.x.saturating_add(cand.width)) else {
                     continue;
-                }
-                (
-                    current.x - cand.x.saturating_add(cand.width),
-                    interval_distance(current.y, current.height, cand.y, cand.height),
-                )
+                };
+                (gap, (current.y, current.height, cand.y, cand.height))
             }
             NavDirection::Down => {
-                if cand.y < current.y.saturating_add(current.height) {
+                let Some(gap) = cand.y.checked_sub(current.y.saturating_add(current.height)) else {
                     continue;
-                }
-                (
-                    cand.y - current.y.saturating_add(current.height),
-                    interval_distance(current.x, current.width, cand.x, cand.width),
-                )
+                };
+                (gap, (current.x, current.width, cand.x, cand.width))
             }
             NavDirection::Up => {
-                if cand.y.saturating_add(cand.height) > current.y {
+                let Some(gap) = current.y.checked_sub(cand.y.saturating_add(cand.height)) else {
                     continue;
-                }
-                (
-                    current.y - cand.y.saturating_add(cand.height),
-                    interval_distance(current.x, current.width, cand.x, cand.width),
-                )
+                };
+                (gap, (current.x, current.width, cand.x, cand.width))
             }
         };
 
-        let score = (secondary > 0, primary, secondary);
+        let a_end = a_start.saturating_add(a_len);
+        let b_end = b_start.saturating_add(b_len);
+        let overlap = a_end.min(b_end).saturating_sub(a_start.max(b_start));
+        let gap = if overlap > 0 {
+            0
+        } else {
+            a_start.max(b_start) - a_end.min(b_end)
+        };
+        let score = (overlap == 0, primary, gap, std::cmp::Reverse(overlap));
         if best.is_none_or(|(_, best_score)| score < best_score) {
             best = Some((id, score));
         }
@@ -1440,6 +1392,26 @@ mod tests {
             find_neighbor(&rects, 0, rects[0].1, NavDirection::Left),
             None
         );
+    }
+
+    #[test]
+    fn find_neighbor_reaches_all_four_corners_in_grid() {
+        // Depth-first order of a -|- split: top-left, bottom-left, top-right, bottom-right.
+        let rects = vec![
+            (0, Rect::new(0, 0, 50, 20), true),
+            (1, Rect::new(0, 20, 50, 20), true),
+            (2, Rect::new(50, 0, 50, 20), true),
+            (3, Rect::new(50, 20, 50, 20), true),
+        ];
+
+        assert_eq!(find_neighbor(&rects, 0, rects[0].1, NavDirection::Right), Some(2));
+        assert_eq!(find_neighbor(&rects, 0, rects[0].1, NavDirection::Down), Some(1));
+        assert_eq!(find_neighbor(&rects, 1, rects[1].1, NavDirection::Right), Some(3));
+        assert_eq!(find_neighbor(&rects, 1, rects[1].1, NavDirection::Up), Some(0));
+        assert_eq!(find_neighbor(&rects, 2, rects[2].1, NavDirection::Down), Some(3));
+        assert_eq!(find_neighbor(&rects, 2, rects[2].1, NavDirection::Left), Some(0));
+        assert_eq!(find_neighbor(&rects, 3, rects[3].1, NavDirection::Left), Some(1));
+        assert_eq!(find_neighbor(&rects, 3, rects[3].1, NavDirection::Up), Some(2));
     }
 
     #[test]

@@ -95,13 +95,18 @@ impl Drag {
         if self.cancelled || snap.scope_id != self.scope_id || self.is_click(mouse) {
             return None;
         }
-        let (source_area, _) = projection_position(&snap.root, area, self.source)?;
+        let (source_area, source_tab) = projection_position(&snap.root, area, self.source)?;
         let pos = position(mouse);
         let pane = hit_pane(&snap.root, area, pos)?;
         let target = pane.tab.map_or(pane.active_id, |(id, _)| id);
         let action = self.action(pane, pos, mouse.modifiers);
+        let noop_tab_move = source_tab.zip(pane.tab).is_some_and(|(src, (_, dst))| {
+            (action == DropAction::TabBefore && src.right() == dst.x)
+                || (action == DropAction::Tab && dst.right() == src.x)
+        });
         if source_area == pane.area
             && (self.kind != DragKind::Tab
+                || noop_tab_move
                 || (!action.is_split() && (target == self.source || action == DropAction::Swap))
                 || (action.is_split() && !pane.is_stack))
         {

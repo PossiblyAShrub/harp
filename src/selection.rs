@@ -507,15 +507,20 @@ impl CopyMode {
     fn move_horizontal(&mut self, dx: i32) {
         let max_col = i32::from(self.cols.saturating_sub(1));
         let next = (i32::from(self.cursor.col) + dx).clamp(0, max_col) as u16;
-        self.cursor.col = if dx < 0 {
-            lead_col_at(
-                &mut self.parser,
-                self.total_scrollback,
-                self.cursor.row,
-                next,
-            )
+        let lead = lead_col_at(
+            &mut self.parser,
+            self.total_scrollback,
+            self.cursor.row,
+            next,
+        );
+        self.cursor.col = if dx > 0 && lead < next {
+            if i32::from(next) < max_col {
+                next + 1
+            } else {
+                self.cursor.col
+            }
         } else {
-            next
+            lead
         };
     }
 
