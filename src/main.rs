@@ -643,18 +643,12 @@ impl App {
         match self.client.recv::<ServerMsg>()? {
             ServerMsg::Scopes(scopes) => {
                 let scope_id = self.snapshot.as_ref().map(|s| s.scope_id);
-                let scope_num = scopes
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| Some(s.id) == scope_id)
-                    .map(|(num, _)| num)
-                    .unwrap_or(0);
-                self.switcher = Some(ScopeSwitcher::with_hosts(
-                    scopes,
-                    self.hosts.clone(),
-                    scope_num,
-                    allow_cancel,
-                ));
+                let mut switcher =
+                    ScopeSwitcher::with_hosts(scopes, self.hosts.clone(), 0, allow_cancel);
+                if let Some(scope_id) = scope_id {
+                    switcher.select_scope(scope_id);
+                }
+                self.switcher = Some(switcher);
             }
             ServerMsg::Error(e) => self.status.set_error(Some(e)),
             _ => {}
@@ -1515,6 +1509,10 @@ impl App {
                         }
                         SwitcherAction::AddHost => {
                             self.host_prompt = Some(String::new());
+                        }
+                        SwitcherAction::SaveLayout => {}
+                        SwitcherAction::LayoutError(error) => {
+                            self.status.set_error(Some(error));
                         }
                     }
                 }

@@ -527,10 +527,6 @@ fn nav_direction(key: KeyEvent, mods: KeyModifiers) -> Option<NavDirection> {
 
 /// Formats a list of `Binding`s into aligned multi-row which-key `Line`s that fit `width`.
 pub fn build_which_key_lines(bindings: &[Binding], width: u16) -> Vec<Line<'static>> {
-    if bindings.is_empty() || width == 0 {
-        return vec![Line::default()];
-    }
-
     let items: Vec<(String, String, bool)> = bindings
         .iter()
         .map(|b| {
@@ -542,6 +538,14 @@ pub fn build_which_key_lines(bindings: &[Binding], width: u16) -> Vec<Line<'stat
             (b.key.to_string(), label, b.is_group())
         })
         .collect();
+    format_which_key_lines(&items, width)
+}
+
+/// Formats `(key, label, is_group)` entries into aligned multi-row which-key `Line`s that fit `width`.
+pub fn format_which_key_lines(items: &[(String, String, bool)], width: u16) -> Vec<Line<'static>> {
+    if items.is_empty() || width == 0 {
+        return vec![Line::default()];
+    }
 
     // Each item displays as " <key> <label> "
     let max_item_width = items
