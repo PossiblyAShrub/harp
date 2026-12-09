@@ -1463,7 +1463,11 @@ mod tests {
         .unwrap();
         assert_eq!(scope.leaf_count(), 1);
 
-        let spec = ScopeSpec::default_zsh(cwd);
+        let spec = ScopeSpec {
+            machine: "localhost".to_string(),
+            cwd,
+            program: default_shell_program(),
+        };
         scope.new_tab_with_spec(&spec).unwrap();
         assert_eq!(scope.leaf_count(), 2);
         let initial_focus = scope.focused_id;
@@ -1486,7 +1490,11 @@ mod tests {
             (8, 16),
         )
         .unwrap();
-        let spec = ScopeSpec::default_zsh(cwd.clone());
+        let spec = ScopeSpec {
+            machine: "localhost".to_string(),
+            cwd: cwd.clone(),
+            program: default_shell_program(),
+        };
         scope.new_tab_with_spec(&spec).unwrap();
         assert_eq!(scope.leaf_count(), 2);
         let first_tab_focus = scope.focused_id;
