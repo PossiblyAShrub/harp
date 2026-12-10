@@ -1011,8 +1011,13 @@ fn to_nav_dir(dir: NavDir) -> NavDirection {
 }
 
 pub fn run_server(bind_addr: &str) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr)?;
-    listener.set_nonblocking(true)?;
+    crate::debug::install_crash_panic_hook("server");
+    let listener = TcpListener::bind(bind_addr).inspect_err(|e| {
+        crate::debug::log_crash_event("server", &format!("failed to bind {bind_addr}: {e}"));
+    })?;
+    listener.set_nonblocking(true).inspect_err(|e| {
+        crate::debug::log_crash_event("server", &format!("failed to set nonblocking: {e}"));
+    })?;
     let state = Arc::new(Mutex::new(ServerState::new()));
 
     loop {
@@ -1124,10 +1129,21 @@ pub fn run_server(bind_addr: &str) -> Result<()> {
                     let _ = push_handle.join();
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                crate::debug::log_crash_event("server", &format!("listener.accept error: {e}"));
+                thread::sleep(Duration::from_millis(50));
+            }
         }
 
         let mut guard = state.lock().unwrap();
@@ -1423,6 +1439,11 @@ fn control_path_for_host(host: &str) -> Result<PathBuf> {
 
 fn ssh_command(askpass: Option<&AskpassConfig>) -> Command {
     let mut command = Command::new("ssh");
+    command
+        .arg("-o")
+        .arg("ServerAliveInterval=30")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3");
     if let Some(config) = askpass {
         command
             .env("SSH_ASKPASS", &config.program)
@@ -1476,16 +1497,26 @@ fn is_local_addr(addr: &str) -> bool {
 
 fn spawn_background_server(addr: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
+    let stderr_stdio = crate::debug::open_crash_log_append()
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let mut cmd = Command::new(exe);
     cmd.arg("--serve")
         .arg("--bind")
         .arg(addr)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
 
     #[cfg(unix)]
-    cmd.process_group(0);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     cmd.spawn()?;
     Ok(())

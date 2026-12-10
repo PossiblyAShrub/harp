@@ -1,13 +1,15 @@
 use std::{
+    backtrace::Backtrace,
     collections::VecDeque,
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
@@ -158,6 +160,129 @@ pub fn launch_program(program: &str, cols: u16, rows: u16, cwd: &Path) -> Result
     .launch(cols, rows, cwd)
 }
 
+const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
+static CRASH_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+
+pub fn crash_log_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HARP_CRASH_LOG").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(state_home).join("harp").join("crash.log");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("harp")
+            .join("crash.log");
+    }
+    std::env::temp_dir().join("harp-crash.log")
+}
+
+/// Opens `crash.log` for appending, creating parent directories and rotating
+/// the previous log to `crash.log.1` when it exceeds `MAX_CRASH_LOG_BYTES`.
+pub fn open_crash_log_append() -> io::Result<File> {
+    open_crash_log_at(&crash_log_path())
+}
+
+fn open_crash_log_at(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() >= MAX_CRASH_LOG_BYTES
+    {
+        let rotated = path.with_extension("log.1");
+        let _ = fs::rename(path, rotated);
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+pub fn log_crash_event(role: &str, message: &str) {
+    let lock = CRASH_LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut file) = open_crash_log_append() else {
+        return;
+    };
+    let ts = format_utc_timestamp(SystemTime::now());
+    let pid = std::process::id();
+    let _ = writeln!(file, "[{ts}] [{role} pid={pid}] {message}");
+    let _ = file.flush();
+}
+
+pub fn install_crash_panic_hook(role: &'static str) {
+    PANIC_HOOK_INSTALLED.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            let backtrace = Backtrace::force_capture();
+            log_crash_event(
+                role,
+                &format!(
+                    "PANIC on thread '{thread_name}' at {location}: {payload}\n{backtrace}"
+                ),
+            );
+            prev(info);
+        }));
+    });
+}
+
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+/// Converts days since 1970-01-01 to `(year, month, day)` in the proleptic
+/// Gregorian calendar (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +298,32 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("title received (OSC 0/2): \"hello\""))
         );
+    }
+
+    #[test]
+    fn utc_timestamp_formats_unix_epoch_correctly() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00 UTC");
+        let sample = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(format_utc_timestamp(sample), "2023-11-14 22:13:20 UTC");
+    }
+
+    #[test]
+    fn open_crash_log_rotates_when_oversized() {
+        let dir = std::env::temp_dir().join(format!("harp-crash-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("crash.log");
+        {
+            let mut file = open_crash_log_at(&path).unwrap();
+            file.write_all(&vec![b'x'; MAX_CRASH_LOG_BYTES as usize])
+                .unwrap();
+        }
+        {
+            let mut file = open_crash_log_at(&path).unwrap();
+            writeln!(file, "fresh entry").unwrap();
+        }
+        assert!(dir.join("crash.log.1").exists());
+        let current = fs::read_to_string(&path).unwrap();
+        assert_eq!(current, "fresh entry\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

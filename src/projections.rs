@@ -277,6 +277,23 @@ fn sanitize_title(bytes: &[u8]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Feeds terminal output into `parser`, catching any panic inside `vt100`
+/// so a single malformed sequence cannot poison the mutex and crash the server.
+fn process_parser_bytes(parser: &Mutex<vt100::Parser<TitleCallbacks>>, bytes: &[u8]) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process(bytes);
+    }));
+    if result.is_err() {
+        crate::debug::log_crash_event(
+            "server",
+            "recovered from vt100::Parser::process panic on PTY output",
+        );
+    }
+}
+
 pub struct ProjectionTerm {
     master: Option<Box<dyn MasterPty + Send>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
@@ -450,10 +467,11 @@ impl ProjectionTerm {
                     let _ = writer.flush();
                 }
                 if !passthrough.is_empty() {
-                    passthrough_clone
-                        .lock()
-                        .unwrap()
-                        .extend_from_slice(&passthrough);
+                    const MAX_PASSTHROUGH_BUF: usize = 16 * 1024 * 1024;
+                    let mut guard = passthrough_clone.lock().unwrap();
+                    if guard.len() + passthrough.len() <= MAX_PASSTHROUGH_BUF {
+                        guard.extend_from_slice(&passthrough);
+                    }
                 }
 
                 if filter.in_sync_update() && sync_buf.len() + screen.len() <= MAX_SYNC_BUF {
@@ -463,17 +481,17 @@ impl ProjectionTerm {
 
                 if !sync_buf.is_empty() {
                     sync_buf.extend_from_slice(&screen);
-                    parser_clone.lock().unwrap().process(&sync_buf);
+                    process_parser_bytes(&parser_clone, &sync_buf);
                     sync_buf.clear();
                 } else if !screen.is_empty() {
-                    parser_clone.lock().unwrap().process(&screen);
+                    process_parser_bytes(&parser_clone, &screen);
                 }
                 revision_clone.fetch_add(1, Ordering::Release);
                 wake_watchers();
             }
 
             if !sync_buf.is_empty() {
-                parser_clone.lock().unwrap().process(&sync_buf);
+                process_parser_bytes(&parser_clone, &sync_buf);
                 revision_clone.fetch_add(1, Ordering::Release);
                 wake_watchers();
             }

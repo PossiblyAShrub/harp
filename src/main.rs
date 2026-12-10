@@ -1864,6 +1864,22 @@ fn main() -> Result<()> {
             args.get(1).map(String::as_str).unwrap_or("SSH credential"),
         );
     }
+
+    let is_server = args.iter().any(|a| a == "--serve");
+    if !is_server {
+        debug::install_crash_panic_hook("client");
+    }
+
+    if let Err(err) = run_main(&args) {
+        if !is_server {
+            debug::log_crash_event("client", &format!("fatal error: {err:#}"));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_main(args: &[String]) -> Result<()> {
     let mut serve = false;
     let mut ensure_server = false;
     let mut ssh_host: Option<String> = None;
