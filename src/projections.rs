@@ -50,7 +50,10 @@ use ratatui::{
     widgets::{Clear, Paragraph, Widget},
 };
 
-use crate::keybinds::{Binding, MANAGING_BINDS, build_which_key_lines};
+use crate::{
+    keybinds::{Binding, MANAGING_BINDS, build_which_key_lines},
+    projection_scope::{self, ProjectionScope},
+};
 use tui_term::{
     vt100::{self, MouseProtocolEncoding, MouseProtocolMode},
     widget::PseudoTerminal,
@@ -294,9 +297,19 @@ fn process_parser_bytes(parser: &Mutex<vt100::Parser<TitleCallbacks>>, bytes: &[
     }
 }
 
+pub(crate) fn projection_command(program: &str, cwd: &Path) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(program);
+    cmd.cwd(cwd);
+    // Apps run inside Harp's vt100 emulator. Advertise a compatible terminal
+    // so they do not emit extensions intended for the host terminal.
+    cmd.env("TERM", "xterm-256color");
+    cmd
+}
+
 pub struct ProjectionTerm {
     master: Option<Box<dyn MasterPty + Send>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    systemd_scope: Option<Arc<ProjectionScope>>,
     closed: Arc<AtomicBool>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     parser: Arc<Mutex<vt100::Parser<TitleCallbacks>>>,
@@ -322,6 +335,9 @@ impl Drop for ProjectionTerm {
         // Signal any in-process builtin and drop the writer to send EOF,
         // letting the reader thread's blocking read return.
         self.closed.store(true, Ordering::Release);
+        if let Some(scope) = &self.systemd_scope {
+            scope.stop();
+        }
         *self.writer.lock().unwrap() = None;
         wake_watchers();
     }
@@ -341,37 +357,64 @@ impl ProjectionTerm {
         let cols = cols.max(1);
         let rows = rows.max(1);
 
-        let pty = native_pty_system().openpty(PtySize {
+        let size = PtySize {
             rows,
             cols,
             pixel_width: 0,
             pixel_height: 0,
-        })?;
-
-        let mut cmd = CommandBuilder::new(program);
-        cmd.cwd(cwd);
-        // Child applications run inside harp's vt100 terminal emulator rather
-        // than directly in the host terminal. Force TERM=xterm-256color so
-        // apps don't emit host-specific sequences (e.g. xterm-kitty/ghostty
-        // HPA or kitty keyboard extensions) that vt100 doesn't implement.
-        cmd.env("TERM", "xterm-256color");
-        let mut child = pty.slave.spawn_command(cmd)?;
+        };
+        let (pty, mut child, scope) = match projection_scope::launch(size, program, cwd)? {
+            Some(scoped) => (scoped.pty, scoped.child, Some(scoped.scope)),
+            None => {
+                let pty = native_pty_system().openpty(size)?;
+                let child = pty.slave.spawn_command(projection_command(program, cwd))?;
+                (pty, child, None)
+            }
+        };
         crate::debug::log_debug_event(format!("started projection: {program}"));
-        let killer = child.clone_killer();
-        let reader = pty.master.try_clone_reader()?;
-        let writer = pty.master.take_writer()?;
+        let io = pty.master.try_clone_reader().and_then(|reader| {
+            let writer = pty.master.take_writer()?;
+            Ok((reader, writer))
+        });
+        let (reader, writer) = match io {
+            Ok(io) => io,
+            Err(err) => {
+                if let Some(scope) = &scope {
+                    scope.stop();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        let killer = scope.is_none().then(|| child.clone_killer());
+        let on_eof: Box<dyn FnOnce() + Send> = if let Some(scope) = &scope {
+            let scope = Arc::clone(scope);
+            // Descendants can keep the PTY open after the child exits. Stop
+            // the scope as soon as its main process exits to close the PTY.
+            let waiter = thread::spawn(move || {
+                let _ = child.wait();
+                scope.stop();
+            });
+            Box::new(move || {
+                let _ = waiter.join();
+            })
+        } else {
+            Box::new(move || {
+                let _ = child.wait();
+            })
+        };
 
         Self::from_io(
             reader,
             writer,
             Some(pty.master),
-            Some(killer),
+            killer,
+            scope,
             cols,
             rows,
             program,
-            move || {
-                let _ = child.wait();
-            },
+            on_eof,
         )
     }
 
@@ -388,7 +431,7 @@ impl ProjectionTerm {
         let (term_side, builtin_side) = std::os::unix::net::UnixStream::pair()?;
         let reader = Box::new(term_side.try_clone()?);
         let writer = Box::new(term_side);
-        let term = Self::from_io(reader, writer, None, None, cols, rows, name, || {})?;
+        let term = Self::from_io(reader, writer, None, None, None, cols, rows, name, || {})?;
         let closed = Arc::clone(&term.closed);
         thread::spawn(move || {
             run(builtin_side, &closed);
@@ -402,6 +445,7 @@ impl ProjectionTerm {
         writer: Box<dyn Write + Send>,
         master: Option<Box<dyn MasterPty + Send>>,
         killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+        systemd_scope: Option<Arc<ProjectionScope>>,
         cols: u16,
         rows: u16,
         program: &str,
@@ -505,6 +549,7 @@ impl ProjectionTerm {
         Ok(Self {
             master,
             killer,
+            systemd_scope,
             closed,
             writer,
             parser,
@@ -585,6 +630,9 @@ impl ProjectionTerm {
         self.closed.store(true, Ordering::Release);
         if let Some(killer) = &mut self.killer {
             let _ = killer.kill();
+        }
+        if let Some(scope) = &self.systemd_scope {
+            scope.stop();
         }
         *self.writer.lock().unwrap() = None;
         wake_watchers();
@@ -2067,9 +2115,251 @@ impl Widget for &ProjectionTerm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, time::Instant};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn systemd_scope_mock_child() {
+        let Ok(mode) = std::env::var("HARP_SCOPE_MOCK_CHILD") else {
+            return;
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let quick = ProjectionTerm::with_command(80, 24, "./quick$exit", &cwd).unwrap();
+        wait_for_projection(|| quick.is_exited());
+        assert!(
+            quick
+                .parser
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .contains("quick")
+        );
+        assert_eq!(quick.systemd_scope.is_some(), mode == "scoped");
+        if mode == "scoped" {
+            assert!(
+                quick
+                    .parser
+                    .lock()
+                    .unwrap()
+                    .screen()
+                    .contents()
+                    .contains("descendant stopped")
+            );
+        }
+        drop(quick);
+
+        let log = std::env::var_os("HARP_SCOPE_MOCK_STOP_LOG").unwrap();
+        if mode == "scoped" {
+            for (command, explicit_close) in
+                [("nested/interactive", true), ("./interactive", false)]
+            {
+                let mut term = ProjectionTerm::with_command(80, 24, command, &cwd).unwrap();
+                wait_for_projection(|| {
+                    term.parser
+                        .lock()
+                        .unwrap()
+                        .screen()
+                        .contents()
+                        .contains("interactive")
+                });
+                assert!(!term.is_exited());
+                if explicit_close {
+                    term.force_close();
+                    wait_for_projection(|| term.is_exited());
+                    drop(term);
+                } else {
+                    // Scope stop must not wait for the terminal writer lock.
+                    let writer = Arc::clone(&term.writer);
+                    let guard = writer.lock().unwrap();
+                    let dropping = thread::spawn(move || drop(term));
+                    wait_for_projection(|| fs::read_to_string(&log).unwrap().lines().count() >= 3);
+                    drop(guard);
+                    dropping.join().unwrap();
+                }
+            }
+            wait_for_projection(|| fs::read_to_string(&log).unwrap().lines().count() >= 3);
+            for program in ["./nonexistent", "./non-executable", "./bad-interpreter"] {
+                assert!(
+                    ProjectionTerm::with_command(80, 24, program, &cwd).is_err(),
+                    "invalid program {program} should fail synchronously"
+                );
+            }
+        } else if mode == "slow" {
+            wait_for_projection(|| !fs::read_to_string(&log).unwrap().is_empty());
+        }
+    }
+
+    fn wait_for_projection(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for projection"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn systemd_scope_and_direct_fallback_are_mockable() {
+        struct MockDirectory(PathBuf);
+        impl Drop for MockDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "harp-scope-test-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = MockDirectory(root);
+        let bin = root.0.join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(bin.join("nested")).unwrap();
+        let launcher_only = root.0.join("launcher-only");
+        let cleanup_only = root.0.join("cleanup-only");
+        fs::create_dir(&launcher_only).unwrap();
+        fs::create_dir(&cleanup_only).unwrap();
+        let systemd_run = r#"#!/bin/sh
+[ "$1 $2 $3 $4 $5 $6" = '--user --scope --quiet --send-sighup --collect --description=Harp projection' ] || exit 2
+case "$7 $8" in '--unit=harp-projection-'*.scope' --') ;; *) exit 2 ;; esac
+export HARP_SCOPE_MOCK_UNIT=${7#--unit=}
+printf '%s\n' "$HARP_SCOPE_MOCK_UNIT" >> "$HARP_SCOPE_MOCK_RUN_LOG"
+case "$HARP_SCOPE_MOCK_CHILD" in
+    denied) echo 'scope startup denied'; exit 1 ;;
+    slow)
+        trap '' HUP
+        release="$HARP_SCOPE_MOCK_RELEASE_DIR/$HARP_SCOPE_MOCK_UNIT"
+        i=0
+        while [ ! -f "$release" ] && [ "$i" -lt 500 ]; do
+            /bin/sleep 0.02
+            i=$((i + 1))
+        done
+        ;;
+esac
+shift 8
+exec "$@"
+"#;
+        let systemctl = r#"#!/bin/sh
+[ "$1 $2 $3" = '--user --no-block stop' ] || exit 2
+: > "$HARP_SCOPE_MOCK_RELEASE_DIR/$4"
+printf '%s\n' "$4" >> "$HARP_SCOPE_MOCK_STOP_LOG"
+"#;
+        let projection = r#"#!/bin/sh
+printf '%s|%s|%s|%s\n' "$HARP_SCOPE_MOCK_UNIT" "${0##*/}" "$TERM" "$PWD" >> "$HARP_SCOPE_MOCK_PROJECTION_LOG"
+release="$HARP_SCOPE_MOCK_RELEASE_DIR/$HARP_SCOPE_MOCK_UNIT"
+wait_for_stop() {
+    i=0
+    while [ ! -f "$release" ] && [ "$i" -lt 250 ]; do
+        /bin/sleep 0.02
+        i=$((i + 1))
+    done
+    if [ -f "$release" ]; then echo 'descendant stopped'; fi
+}
+case "$0" in
+    *interactive) echo interactive; wait_for_stop ;;
+    *)
+        echo quick
+        if [ -n "$HARP_SCOPE_MOCK_UNIT" ]; then
+            (
+                trap '' HUP
+                : > "$release.ready"
+                wait_for_stop
+            ) &
+            while [ ! -f "$release.ready" ]; do /bin/sleep 0.02; done
+        fi
+        exit 1
+        ;;
+esac
+"#;
+        for (path, contents) in [
+            (bin.join("systemd-run"), systemd_run),
+            (bin.join("systemctl"), systemctl),
+            (root.0.join("interactive"), projection),
+            (bin.join("nested/interactive"), projection),
+            (root.0.join("quick$exit"), projection),
+            (
+                root.0.join("bad-interpreter"),
+                "#!/nonexistent/harp-test-interpreter\n",
+            ),
+        ] {
+            fs::write(&path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(root.0.join("non-executable"), projection).unwrap();
+        fs::copy(bin.join("systemd-run"), launcher_only.join("systemd-run")).unwrap();
+        fs::copy(bin.join("systemctl"), cleanup_only.join("systemctl")).unwrap();
+        for (mode, path) in [
+            ("scoped", &bin),
+            ("denied", &bin),
+            ("missing-launcher", &cleanup_only),
+            ("missing-cleanup", &launcher_only),
+            ("slow", &bin),
+        ] {
+            let run_log = root.0.join(format!("{mode}-run.log"));
+            let stop_log = root.0.join(format!("{mode}-stop.log"));
+            let projection_log = root.0.join(format!("{mode}-projection.log"));
+            for log in [&run_log, &stop_log, &projection_log] {
+                fs::write(log, "").unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "projections::tests::systemd_scope_mock_child"])
+                .current_dir(&root.0)
+                .env("PATH", path)
+                .env("HARP_SCOPE_MOCK_CHILD", mode)
+                .env("HARP_SCOPE_MOCK_RUN_LOG", &run_log)
+                .env("HARP_SCOPE_MOCK_STOP_LOG", &stop_log)
+                .env("HARP_SCOPE_MOCK_PROJECTION_LOG", &projection_log)
+                .env("HARP_SCOPE_MOCK_RELEASE_DIR", &root.0)
+                .env_remove("HARP_SCOPE_MOCK_UNIT")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let run_log = fs::read_to_string(run_log).unwrap();
+            let started: Vec<_> = run_log.lines().collect();
+            let stop_log = fs::read_to_string(stop_log).unwrap();
+            let mut stopped: Vec<_> = stop_log.lines().collect();
+            let projection_log = fs::read_to_string(projection_log).unwrap();
+            let expected =
+                |unit, program| format!("{unit}|{program}|xterm-256color|{}\n", root.0.display());
+            if mode == "scoped" {
+                assert_eq!(started.len(), 6);
+                assert_eq!(
+                    projection_log,
+                    expected(started[0], "quick$exit")
+                        + &expected(started[1], "interactive")
+                        + &expected(started[2], "interactive")
+                );
+                let mut started = started[..3].to_vec();
+                stopped.sort_unstable();
+                started.sort_unstable();
+                assert!(started.windows(2).all(|pair| pair[0] != pair[1]));
+                assert_eq!(stopped, started);
+            } else {
+                assert_eq!(
+                    started.len(),
+                    usize::from(matches!(mode, "denied" | "slow"))
+                );
+                if mode == "slow" {
+                    assert_eq!(stopped, started);
+                } else {
+                    assert!(stopped.is_empty());
+                }
+                assert_eq!(projection_log, expected("", "quick$exit"));
+            }
+        }
     }
 
     #[test]

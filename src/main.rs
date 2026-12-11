@@ -31,6 +31,7 @@ mod debug;
 mod drag;
 mod keybinds;
 mod picker;
+mod projection_scope;
 mod projections;
 mod protocol;
 mod scopes;
@@ -1852,6 +1853,9 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn main() -> Result<()> {
+    if let Some(result) = projection_scope::run_as_helper() {
+        return result;
+    }
     let args: Vec<String> = std::env::args().collect();
     if std::env::var_os("HARP_ASKPASS_HELPER").is_some() {
         let config = server::AskpassConfig {
